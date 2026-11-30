@@ -27,7 +27,7 @@ use math::{
     liquidity_amounts_first_deposit, quote,
 };
 use soroban_sdk::token::{TokenClient, TokenInterface};
-use soroban_sdk::{contract, contractimpl, contracttype, Address, Env, IntoVal, String};
+use soroban_sdk::{contract, contractimpl, contracttype, symbol_short, Address, Env, IntoVal, String};
 
 #[contracttype]
 #[derive(Clone)]
@@ -258,6 +258,12 @@ impl AmmPool {
         )
     }
 
+    /// Add liquidity to the pool (0% fee).
+    ///
+    /// Proportional token quotes (`quote`) and LP share minting
+    /// (`floor(sqrt(amount_a * amount_b))` on first deposit, or
+    /// `min(amount_a * total_lp / reserve_a, amount_b * total_lp / reserve_b)` thereafter)
+    /// use integer division that rounds down (truncates toward zero).
     pub fn add_liquidity(
         env: Env,
         user: Address,
@@ -289,6 +295,11 @@ impl AmmPool {
 
         assert!(amount_a >= min_a && amount_b >= min_b, "slippage add");
 
+        let supply = total_lp(&env);
+        let liq =
+            checked_mint_lp_shares(amount_a, amount_b, reserve_a, reserve_b, supply).expect("liq");
+        assert!(liq > 0, "liq");
+
         TokenClient::new(&env, &ta).transfer(&user, &pool, &amount_a);
         TokenClient::new(&env, &tb).transfer(&user, &pool, &amount_b);
 
@@ -311,6 +322,10 @@ impl AmmPool {
         liq
     }
 
+    /// Burn LP tokens and withdraw pro-rata reserves (0% fee).
+    ///
+    /// Withdrawn amounts `lp_amount * reserve / total_lp` round down
+    /// (truncate toward zero), leaving any integer remainder in pool reserves.
     pub fn remove_liquidity(
         env: Env,
         user: Address,
@@ -346,7 +361,11 @@ impl AmmPool {
         (amount_a, amount_b)
     }
 
-    /// Assumes `token_in` already transferred to this pool in this transaction.
+    /// Constant-product swap; assumes `token_in` was already transferred to this pool in this transaction.
+    ///
+    /// Applies a fixed 0.3% (30 basis points, `997 / 1000` parts per thousand) fee on `amount_in`.
+    /// Both the fee-adjusted input (`amount_in * 997 / 1000`) and the output amount
+    /// round down (truncate toward zero), favoring pool reserves. Enforces `out >= min_out`.
     pub fn swap(env: Env, token_in: Address, to: Address, min_out: i128) -> i128 {
         assert_not_in_flash_swap(&env);
         assert!(to != env.current_contract_address(), "to");
@@ -380,15 +399,20 @@ impl AmmPool {
         if token_in == ta {
             set_reserves(&env, new_in, new_out);
         } else {
-            set_reserves(&env, new_out, new_in);
-        }
+            (new_out, new_in)
+        };
+        set_reserves(&env, new_a, new_b);
 
         TokenClient::new(&env, &token_out).transfer(&pool, &to, &out);
         grow_cumulative(&env);
+        emit_reserve_change(&env, reserve_a, reserve_b, new_a, new_b);
         out
     }
 
-    /// Flash swap: sends assets out, invokes `on_flash` on `callback`, then enforces constant-product K (fee on repaid leg).
+    /// Flash swap: sends assets out, invokes `on_flash` on `callback`, then enforces constant-product K.
+    ///
+    /// Charges a 0.3% (30 basis points, `3 / 1000` parts per thousand) fee on the repaid input leg(s)
+    /// and validates `lhs >= rhs` using exact 256-bit arithmetic (`flash_k_ok`) so rounding favors the pool.
     pub fn flash_swap(
         env: Env,
         recipient: Address,
@@ -536,8 +560,9 @@ impl TokenInterface for AmmPool {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
     use soroban_sdk::token::{StellarAssetClient, TokenClient};
+    use soroban_sdk::{Symbol, TryFromVal};
 
     #[contracttype]
     #[derive(Clone)]

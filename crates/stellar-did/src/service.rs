@@ -44,6 +44,7 @@
 //! ));
 //! ```
 
+use crate::key_rotation::{KeyRotationRecord, VerificationMethod};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -127,6 +128,71 @@ fn is_scheme_allowed(scheme: &str) -> bool {
     ALLOWED_SCHEMES.contains(&scheme)
 }
 
+/// Validates a raw endpoint URI string against the scheme allowlist.
+fn validate_endpoint_uri(raw: &str) -> Result<(), DidError> {
+    let parsed = url::Url::parse(raw).map_err(|e| DidError::InvalidUri {
+        input: raw.to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let scheme = parsed.scheme();
+    if !is_scheme_allowed(scheme) {
+        return Err(DidError::InvalidScheme {
+            scheme: scheme.to_string(),
+            uri: raw.to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates a DID string against W3C DID Core `did:<method>:<id>` syntax.
+pub(crate) fn validate_did(did: &str) -> Result<(), DidError> {
+    if did.is_empty() || did.chars().any(char::is_whitespace) {
+        return Err(DidError::InvalidDid {
+            input: did.to_string(),
+            reason: "DID must be non-empty and contain no whitespace".to_string(),
+        });
+    }
+
+    let Some(rest) = did.strip_prefix("did:") else {
+        return Err(DidError::InvalidDid {
+            input: did.to_string(),
+            reason: "DID must start with `did:`".to_string(),
+        });
+    };
+
+    let Some((method, method_id)) = rest.split_once(':') else {
+        return Err(DidError::InvalidDid {
+            input: did.to_string(),
+            reason: "DID must contain a method and method-specific identifier".to_string(),
+        });
+    };
+
+    if method.is_empty()
+        || !method
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return Err(DidError::InvalidDid {
+            input: did.to_string(),
+            reason: format!("invalid DID method `{method}`"),
+        });
+    }
+
+    if method_id.is_empty()
+        || method_id.ends_with(':')
+        || method_id.chars().any(char::is_control)
+    {
+        return Err(DidError::InvalidDid {
+            input: did.to_string(),
+            reason: "DID method-specific identifier must be non-empty and well-formed".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
 // ── ServiceEndpoint ───────────────────────────────────────────────────────────
 
 /// A validated URI used as a DID service endpoint.
@@ -150,24 +216,11 @@ impl ServiceEndpoint {
     /// the allowlist (`https`, `http`, `did`).
     pub fn uri(input: impl Into<String>) -> Result<Self, DidError> {
         let raw = input.into();
-
         // Use the `url` crate for normalization and scheme extraction.
         // `did:` URIs are parsed by the url crate with scheme "did", which is
         // exactly what we need for the allowlist check.
-        let parsed = url::Url::parse(&raw).map_err(|e| DidError::InvalidUri {
-            input: raw.clone(),
-            reason: e.to_string(),
-        })?;
-
-        let scheme = parsed.scheme();
-        if !is_scheme_allowed(scheme) {
-            return Err(DidError::InvalidScheme {
-                scheme: scheme.to_string(),
-                uri: raw,
-            });
-        }
-
-        Ok(ServiceEndpoint(raw))
+        validate_endpoint_uri(&raw)?;
+        Ok(Self(raw))
     }
 
     /// The underlying URI string.
@@ -254,17 +307,103 @@ pub struct DidDocument {
     /// Service endpoints registered in this document.
     #[serde(default)]
     pub service: Vec<Service>,
+    /// Active verification methods (public keys) for this DID subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_method: Vec<VerificationMethod>,
+    /// Ordered history of key rotations performed on this document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_rotation_history: Vec<KeyRotationRecord>,
 }
 
 impl DidDocument {
     /// Create an empty DID document for the given subject `id`.
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
-        DidDocument {
+        Self {
             id: id.into(),
             verification_method: Vec::new(),
             service: Vec::new(),
+            verification_method: Vec::new(),
+            key_rotation_history: Vec::new(),
         }
+        let doc: Self =
+            serde_json::from_value(value).map_err(|e| DidError::InvalidDocumentJson {
+                reason: e.to_string(),
+            })?;
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    /// Validate the document's DID Core invariants, service entries, and
+    /// additional properties without mutating state.
+    pub fn validate(&self) -> Result<(), DidError> {
+        validate_did(&self.id)?;
+
+        for key in self.additional_properties.keys() {
+            if key.trim().is_empty() {
+                return Err(DidError::EmptyPropertyKey);
+            }
+            if RESERVED_DOCUMENT_FIELDS.contains(&key.as_str()) {
+                return Err(DidError::ReservedProperty(key.clone()));
+            }
+        }
+
+        let mut seen_ids = HashSet::with_capacity(self.service.len());
+        for svc in &self.service {
+            if svc.id.trim().is_empty() {
+                return Err(DidError::EmptyServiceId);
+            }
+            if svc.service_type.trim().is_empty() {
+                return Err(DidError::EmptyServiceType);
+            }
+            validate_endpoint_uri(svc.service_endpoint.as_str())?;
+            if !seen_ids.insert(svc.id.as_str()) {
+                return Err(DidError::DuplicateServiceId(svc.id.clone()));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validate and serialize the DID document to a deterministic JSON string.
+    pub fn to_json(&self) -> Result<String, DidError> {
+        self.validate()?;
+        serde_json::to_string(self).map_err(|e| DidError::InvalidDocumentJson {
+            reason: e.to_string(),
+        })
+    }
+
+    /// Set an additional (extension) top-level property on the document.
+    ///
+    /// # Errors
+    ///
+    /// * [`DidError::EmptyPropertyKey`] — `key` is empty or whitespace-only.
+    /// * [`DidError::ReservedProperty`] — `key` is `"id"` or `"service"`.
+    pub fn set_property(
+        &mut self,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Result<(), DidError> {
+        let key = key.into();
+        if key.trim().is_empty() {
+            return Err(DidError::EmptyPropertyKey);
+        }
+        if RESERVED_DOCUMENT_FIELDS.contains(&key.as_str()) {
+            return Err(DidError::ReservedProperty(key));
+        }
+        self.additional_properties.insert(key, value);
+        Ok(())
+    }
+
+    /// Look up an additional top-level property by key.
+    pub fn get_property(&self, key: &str) -> Option<&serde_json::Value> {
+        self.additional_properties.get(key)
+    }
+
+    /// Remove an additional top-level property by key, returning its value if
+    /// present.
+    pub fn remove_property(&mut self, key: &str) -> Option<serde_json::Value> {
+        self.additional_properties.remove(key)
     }
 
     /// Add a verification method to the document, rejecting duplicates.
@@ -282,10 +421,7 @@ impl DidDocument {
     ///   missing or malformed required fields.
     /// * [`DidError::DuplicateVerificationMethodId`] — a verification method
     ///   with the same canonical identifier is already registered.
-    pub fn add_verification_method(
-        &mut self,
-        method: VerificationMethod,
-    ) -> Result<(), DidError> {
+    pub fn add_verification_method(&mut self, method: VerificationMethod) -> Result<(), DidError> {
         validate_verification_method(&method)?;
 
         let candidate = canonical_verification_method_id(&self.id, &method.id);
@@ -377,10 +513,9 @@ impl DidDocument {
     /// Returns [`DidError::InvalidDocument`] on malformed JSON or any
     /// validation error from [`DidDocument::validate`].
     pub fn from_json(json: &str) -> Result<Self, DidError> {
-        let doc: Self =
-            serde_json::from_str(json).map_err(|e| DidError::InvalidDocument {
-                reason: e.to_string(),
-            })?;
+        let doc: Self = serde_json::from_str(json).map_err(|e| DidError::InvalidDocument {
+            reason: e.to_string(),
+        })?;
         doc.validate()?;
         Ok(doc)
     }
@@ -401,19 +536,7 @@ impl DidDocument {
         // Re-validate the scheme as defense-in-depth.  A ServiceEndpoint
         // constructed through the public API is already valid, but a document
         // deserialized from untrusted JSON could carry any string.
-        let parsed = url::Url::parse(service.service_endpoint.as_str()).map_err(|e| {
-            DidError::InvalidUri {
-                input: service.service_endpoint.as_str().to_string(),
-                reason: e.to_string(),
-            }
-        })?;
-        let scheme = parsed.scheme();
-        if !is_scheme_allowed(scheme) {
-            return Err(DidError::InvalidScheme {
-                scheme: scheme.to_string(),
-                uri: service.service_endpoint.as_str().to_string(),
-            });
-        }
+        validate_endpoint_uri(service.service_endpoint.as_str())?;
 
         // Reject duplicate IDs: a second entry with the same ID cannot shadow
         // the first without the caller explicitly removing the original.
@@ -436,6 +559,105 @@ impl DidDocument {
     #[must_use]
     pub fn get_service(&self, id: &str) -> Option<&Service> {
         self.service.iter().find(|s| s.id == id)
+    }
+
+    /// Register a new active [`VerificationMethod`] on this document.
+    ///
+    /// # Errors
+    ///
+    /// - [`DidError::InvalidKey`] if any field of `method` is invalid.
+    /// - [`DidError::DuplicateKeyId`] if a key with `method.id` is already active.
+    pub fn add_verification_method(&mut self, method: VerificationMethod) -> Result<(), DidError> {
+        method.validate()?;
+        if self.verification_method.iter().any(|k| k.id == method.id) {
+            return Err(DidError::DuplicateKeyId(method.id));
+        }
+        self.verification_method.push(method);
+        Ok(())
+    }
+
+    /// Atomically rotate an active verification method to `new_key` and append
+    /// a [`KeyRotationRecord`] to `key_rotation_history`.
+    ///
+    /// On any validation failure, neither `verification_method` nor
+    /// `key_rotation_history` is modified.
+    ///
+    /// # Errors
+    ///
+    /// - [`DidError::InvalidKey`] if `previous_key_id` is blank or `new_key` is invalid.
+    /// - [`DidError::KeyNotFound`] if `previous_key_id` is not an active key.
+    /// - [`DidError::DuplicateKeyId`] if `new_key.id` is already active or
+    ///   equals `previous_key_id`.
+    /// - [`DidError::InvalidKeyRotation`] if `new_key` has the same public key
+    ///   material as the key being retired.
+    /// - [`DidError::InvalidRotationTimestamp`] if `rotated_at` is earlier than
+    ///   the most recent rotation timestamp.
+    pub fn rotate_key(
+        &mut self,
+        previous_key_id: &str,
+        new_key: VerificationMethod,
+        rotated_at: u64,
+        reason: Option<String>,
+    ) -> Result<&KeyRotationRecord, DidError> {
+        if previous_key_id.trim().is_empty() {
+            return Err(DidError::InvalidKey(
+                "previous_key_id must not be empty".to_string(),
+            ));
+        }
+        new_key.validate()?;
+
+        let prev_idx = self
+            .verification_method
+            .iter()
+            .position(|k| k.id == previous_key_id)
+            .ok_or_else(|| DidError::KeyNotFound(previous_key_id.to_string()))?;
+
+        if new_key.id == previous_key_id
+            || self.verification_method.iter().any(|k| k.id == new_key.id)
+        {
+            return Err(DidError::DuplicateKeyId(new_key.id));
+        }
+
+        if self.verification_method[prev_idx].public_key_multibase == new_key.public_key_multibase {
+            return Err(DidError::InvalidKeyRotation(
+                "new key material must differ from the retired key".to_string(),
+            ));
+        }
+
+        if let Some(last) = self.key_rotation_history.last() {
+            if rotated_at < last.rotated_at {
+                return Err(DidError::InvalidRotationTimestamp {
+                    attempted: rotated_at,
+                    previous: last.rotated_at,
+                });
+            }
+        }
+
+        let new_key_id = new_key.id.clone();
+        self.verification_method[prev_idx] = new_key;
+
+        let sequence = self.key_rotation_history.len() as u64 + 1;
+        self.key_rotation_history.push(KeyRotationRecord {
+            sequence,
+            previous_key_id: previous_key_id.to_string(),
+            new_key_id,
+            rotated_at,
+            reason,
+        });
+
+        Ok(self.key_rotation_history.last().expect("just pushed"))
+    }
+
+    /// Return the currently active verification methods.
+    #[must_use]
+    pub fn active_keys(&self) -> &[VerificationMethod] {
+        &self.verification_method
+    }
+
+    /// Return the ordered key-rotation history for this document.
+    #[must_use]
+    pub fn key_rotation_history(&self) -> &[KeyRotationRecord] {
+        &self.key_rotation_history
     }
 }
 
@@ -604,11 +826,10 @@ mod tests {
         // by using the Deserialize path via JSON — but since ServiceEndpoint
         // stores a plain String, deserialization does not validate; that is the
         // defence-in-depth path we are testing here).
-        let bad_ep = ServiceEndpoint(
-            // Private field — craft via json round-trip
-            serde_json::from_value::<String>(serde_json::json!("javascript:alert(1)"))
-                .expect("deserialize"),
-        );
+        // The `String` field is private, but deserialization does not validate,
+        // so a JSON round-trip crafts an endpoint that bypassed the constructor.
+        let bad_ep: ServiceEndpoint =
+            serde_json::from_value(serde_json::json!("javascript:alert(1)")).expect("deserialize");
         let svc = Service {
             id: "did:stellar:testnet:GABC#bad".to_string(),
             service_type: "Malicious".to_string(),
@@ -800,7 +1021,7 @@ mod tests {
 
     #[test]
     fn from_json_rejects_duplicate_verification_method_ids() {
-        let raw = r#"{
+        let raw = r##"{
             "id": "did:stellar:testnet:GABC",
             "verificationMethod": [
                 {
@@ -814,7 +1035,7 @@ mod tests {
                     "controller": "did:stellar:testnet:GABC"
                 }
             ]
-        }"#;
+        }"##;
         let err = DidDocument::from_json(raw).unwrap_err();
         assert!(matches!(err, DidError::DuplicateVerificationMethodId(_)));
     }
