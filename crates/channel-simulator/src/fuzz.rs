@@ -30,7 +30,7 @@
 
 use crate::disconnection::{DisconnectionConfig, DisconnectionTracker};
 use crate::network::{NetworkTopology, TopologyType};
-use crate::{SimulatedNode, SimulatorConfig, SimulatorError};
+use crate::{LiquidityModel, SimulatedNode, SimulatorConfig, SimulatorError};
 use channel_router::fee_cap::FeeCap;
 use channel_router::pathfinder::Pathfinder;
 use channel_router::{NetworkGraph, Route, RouteRequest};
@@ -821,6 +821,9 @@ impl TopologyFuzzer {
             max_payment_amount: min_capacity * rng.gen_range(1i128..8),
             seed: None,
             disconnection: None,
+            // Fuzzing checks topology and routing invariants; moving balances
+            // is exercised by the simulator's own liquidity tests.
+            liquidity_model: LiquidityModel::Static,
         }
     }
 
