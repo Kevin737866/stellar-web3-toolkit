@@ -24,6 +24,8 @@ pub mod invariants;
 pub mod keeper;
 pub mod key_hygiene;
 pub mod merkle;
+
+pub use merkle::{AirdropLeaf, Hash, MerkleClaimError, MerkleClaimTracker, MerkleTree};
 pub mod migration_diff;
 pub mod monitoring_dashboard;
 pub mod onboarding;
