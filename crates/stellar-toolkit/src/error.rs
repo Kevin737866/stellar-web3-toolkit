@@ -35,8 +35,8 @@ pub enum ToolkitError {
     Horizon(String),
     #[error("horizon pagination error: {0}")]
     HorizonPagination(#[from] crate::horizon::HorizonPaginationError),
-    #[error("presigned deploy error: {0}")]
-    PresignedDeploy(#[from] crate::presigned_deploy::PresignedDeployError),
+    #[error("state inspection error: {0}")]
+    StateInspection(#[from] crate::state_inspector::PageCursorError),
 }
 
 pub type Result<T> = std::result::Result<T, ToolkitError>;

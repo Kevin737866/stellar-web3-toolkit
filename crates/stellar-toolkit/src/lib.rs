@@ -114,15 +114,8 @@ pub use session_keys::{
 };
 pub use signal_sync::{Signal, SignalSnapshot, SyncError, SyncReport, SNAPSHOT_VERSION};
 pub use state_inspector::{
-    Durability, StateEntry, StateExport, StateInspector, StatePage, StateQuery,
-    STATE_EXPORT_SCHEMA_VERSION,
+    Durability, PageCursor, PageCursorError, StateEntry, StateInspector, StatePage, StateQuery,
 };
-pub use soroban_rpc::{
-    poll_transaction, poll_transaction_with_sleep, validate_rpc_url, validate_tx_hash,
-    HttpSorobanRpcClient, PollConfig, PollError, PollOutcome, SorobanRpcTransport,
-    TerminalTransactionResult, TransactionReceipt, TransactionStatusResponse,
-};
-pub use state_inspector::{Durability, StateEntry, StateInspector, StatePage, StateQuery};
 pub use timelock::{
     authorize_governance_action, DelayKind, GovernanceAction, GovernanceRole,
     ProposalQuorumProgress, TimelockError, TimelockPolicy, MAX_PAUSE_DELAY, MIN_PAUSE_DELAY,
