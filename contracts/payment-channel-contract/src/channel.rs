@@ -2,10 +2,15 @@
 //!
 //! Core channel management logic for the payment channel system.
 
-use soroban_sdk::{Env, BytesN, Address, Vec, Map, Val, Bytes};
+// Parts of this module are a complete API that the contract entrypoints in
+// `lib.rs` do not call yet. They are kept (and exercised by tests) rather than
+// deleted, so the allow is scoped to this module instead of the whole crate.
+#![allow(dead_code)]
 
-use crate::types::{ChannelState, ChannelConfig, ChannelStats, RouteHop};
+use soroban_sdk::{Address, Bytes, BytesN, Env, Map, TryFromVal, Val};
+
 use crate::error::PaymentChannelError;
+use crate::types::{ChannelConfig, ChannelState, HTLCInfo, RouteHop};
 
 /// Channel manager for handling channel operations
 pub struct ChannelManager;
@@ -35,7 +40,8 @@ impl ChannelManager {
         }
 
         // Sort participants for deterministic ordering
-        let (sorted_a, sorted_b) = Self::sort_participants(participant_a.clone(), participant_b.clone());
+        let (sorted_a, sorted_b) =
+            Self::sort_participants(participant_a.clone(), participant_b.clone());
 
         // Generate channel ID
         let channel_id = Self::generate_channel_id(env, &sorted_a, &sorted_b);
@@ -54,7 +60,8 @@ impl ChannelManager {
 
         // Validate channel reserves
         let config = ChannelConfig::default();
-        if initial_balance_a < config.channel_reserve || initial_balance_b < config.channel_reserve {
+        if initial_balance_a < config.channel_reserve || initial_balance_b < config.channel_reserve
+        {
             return Err(PaymentChannelError::ReserveNotMet);
         }
 
@@ -93,7 +100,7 @@ impl ChannelManager {
         data.extend_from_slice(&ts.to_be_bytes());
         // Use contract address as additional entropy
         let contract = env.current_contract_address();
-        data.extend_from_slice(&contract.to_val().to_object().to_bytes());
+        crate::append_address(&mut data, &contract);
 
         let hash: BytesN<32> = env.crypto().sha256(&data).into();
         hash
@@ -124,12 +131,17 @@ impl ChannelManager {
             return Err(PaymentChannelError::InsufficientBalance);
         }
 
-        // Check reserve is maintained
-        if from_a && channel.balance_a - amount < config.channel_reserve {
+        if config.channel_reserve < 0 {
+            return Err(PaymentChannelError::InvalidBalance);
+        }
+
+        // Check reserve is maintained (enforce whichever reserve is stricter)
+        let effective_reserve = config.channel_reserve.max(channel.channel_reserve);
+        if from_a && channel.balance_a - amount < effective_reserve {
             return Err(PaymentChannelError::ReserveNotMet);
         }
 
-        if !from_a && channel.balance_b - amount < config.channel_reserve {
+        if !from_a && channel.balance_b - amount < effective_reserve {
             return Err(PaymentChannelError::ReserveNotMet);
         }
 
@@ -181,7 +193,12 @@ impl ChannelManager {
     }
 
     /// Check if the channel supports a payment amount
-    pub fn can_support_payment(channel: &ChannelState, amount: i128, from_a: bool, reserve: i128) -> bool {
+    pub fn can_support_payment(
+        channel: &ChannelState,
+        amount: i128,
+        from_a: bool,
+        reserve: i128,
+    ) -> bool {
         let capacity = if from_a {
             Self::get_send_capacity(channel, true, reserve)
         } else {
@@ -213,10 +230,7 @@ impl ChannelManager {
     }
 
     /// Rebalance the channel by swapping capacities
-    pub fn rebalance(
-        channel: &mut ChannelState,
-        amount: i128,
-    ) -> Result<(), PaymentChannelError> {
+    pub fn rebalance(channel: &mut ChannelState, amount: i128) -> Result<(), PaymentChannelError> {
         if amount < 0 {
             return Err(PaymentChannelError::InvalidBalance);
         }
@@ -229,9 +243,42 @@ impl ChannelManager {
         Ok(())
     }
 
+    /// Compute `(pending_htlc_count, pending_htlc_amount)` for active
+    /// (unclaimed and unrefunded) HTLCs in a channel's HTLC map.
+    pub fn compute_pending_htlc_metrics(
+        env: &Env,
+        htlcs: &Map<Val, Val>,
+    ) -> Result<(u32, i128), PaymentChannelError> {
+        let mut count: u32 = 0;
+        let mut total_amount: i128 = 0;
+
+        for (_, val) in htlcs.iter() {
+            if let Ok(htlc) = HTLCInfo::try_from_val(env, &val) {
+                if !htlc.is_claimed && !htlc.is_refunded {
+                    if htlc.amount < 0 {
+                        return Err(PaymentChannelError::InvalidHtlcAmount);
+                    }
+                    count = count
+                        .checked_add(1)
+                        .ok_or(PaymentChannelError::MaxHtlcsReached)?;
+                    total_amount = total_amount
+                        .checked_add(htlc.amount)
+                        .ok_or(PaymentChannelError::InvalidHtlcAmount)?;
+                }
+            }
+        }
+
+        Ok((count, total_amount))
+    }
+
     /// Get a summary of channel state for debugging/monitoring
-    pub fn get_channel_summary(channel: &ChannelState) -> ChannelSummary {
-        ChannelSummary {
+    pub fn get_channel_summary(
+        env: &Env,
+        channel: &ChannelState,
+    ) -> Result<ChannelSummary, PaymentChannelError> {
+        let (pending_htlc_count, pending_htlc_amount) =
+            Self::compute_pending_htlc_metrics(env, &channel.htlcs)?;
+        Ok(ChannelSummary {
             channel_id: channel.channel_id.clone(),
             participant_a: channel.participant_a.clone(),
             participant_b: channel.participant_b.clone(),
@@ -239,9 +286,12 @@ impl ChannelManager {
             balance_a: channel.balance_a,
             balance_b: channel.balance_b,
             utilization: Self::get_utilization(channel),
-            is_open: channel.close_time == 0,
-            num_htlcs: channel.htlcs.len() as u32,
-        }
+            is_open: channel.close_time == 0 && !channel.is_cooperative_close,
+            num_htlcs: channel.htlcs.len(),
+            pending_htlc_count,
+            pending_htlc_amount,
+            capacity: channel.total_balance,
+        })
     }
 }
 
@@ -257,4 +307,7 @@ pub struct ChannelSummary {
     pub utilization: u32,
     pub is_open: bool,
     pub num_htlcs: u32,
+    pub pending_htlc_count: u32,
+    pub pending_htlc_amount: i128,
+    pub capacity: i128,
 }

@@ -2,11 +2,61 @@
 //!
 //! Core data types for the Stellar payment channel system.
 
-use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Val};
+use soroban_sdk::{contracttype, Address, Bytes, BytesN, Env, Map, Val, Vec};
+
+/// Why a channel closed, and by which lifecycle path (#350).
+///
+/// A channel that is still open carries [`CloseReason::NotClosed`]. The reason
+/// is written by the entry point that closes the channel and is never
+/// rewritten afterwards, so it is a stable, externally observable answer to
+/// "how did this channel end?".
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    /// The channel is still open (or closing cooperatively but not settled).
+    NotClosed,
+    /// Both participants agreed on a final split and called [`cooperative_close`].
+    ///
+    /// [`cooperative_close`]: crate::PaymentChannel::cooperative_close
+    Cooperative,
+    /// The channel settled on a state both participants had signed.
+    ///
+    /// [`settle_signed_state`]: crate::PaymentChannel::settle_signed_state
+    SignedSettlement,
+    /// A participant force-closed the channel without the counterparty's
+    /// agreement.
+    ///
+    /// [`initiate_unilateral_close`]: crate::PaymentChannel::initiate_unilateral_close
+    Unilateral,
+}
 
 /// Represents a payment channel between two participants
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelStatusReport {
+    /// Unique identifier for this channel
+    pub channel_id: BytesN<32>,
+    /// Whether the channel is currently open (`close_time == 0` and not cooperatively closed)
+    pub is_open: bool,
+    /// Whether the channel was cooperatively closed
+    pub is_cooperative_close: bool,
+    /// Current balance of participant A
+    pub balance_a: i128,
+    /// Current balance of participant B
+    pub balance_b: i128,
+    /// Total channel capacity (`total_balance`)
+    pub capacity: i128,
+    /// Number of active (unclaimed and unrefunded) pending HTLCs
+    pub pending_htlc_count: u32,
+    /// Total amount locked in active pending HTLCs
+    pub pending_htlc_amount: i128,
+    /// Remaining available capacity (`capacity.saturating_sub(pending_htlc_amount)`)
+    pub available_capacity: i128,
+}
+
+/// Represents a payment channel between two participants
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChannelState {
     /// Unique identifier for this channel
     pub channel_id: BytesN<32>,
@@ -18,25 +68,45 @@ pub struct ChannelState {
     pub balance_a: i128,
     /// Current balance of participant B
     pub balance_b: i128,
-    /// Total balance in the channel (should equal balance_a + balance_b)
+    /// Total balance in the channel (should equal `balance_a` + `balance_b`)
     pub total_balance: i128,
     /// Sequence number for state updates (for dispute resolution)
     pub sequence_number: u32,
     /// Whether this is a cooperative close
     pub is_cooperative_close: bool,
+    /// Sequence number the cooperative close was applied at (0 while open).
+    ///
+    /// The close is a settlement of last resort, so it has to survive a retry.
+    /// A retried close presents the same sequence number and balances; recording
+    /// the sequence is what lets the contract tell "the same close again" apart
+    /// from "a different close after one already landed" (#351).
+    pub close_sequence: u32,
     /// Timestamp when channel was closed (0 if open)
     pub close_time: u64,
+    /// Why the channel closed (#350), reported by `get_close_reason`.
+    ///
+    /// Set once by the entry point that closes the channel: cooperative close,
+    /// signed settlement or a unilateral close. Retries of an already-applied
+    /// close do not change it.
+    pub close_reason: CloseReason,
     /// Timeout in seconds for unilateral close dispute period
     pub timeout: u32,
     /// When the channel was created
     pub created_at: u64,
     /// Fee percentage for routing payments (in basis points, 10000 = 100%)
     pub fee_percentage: u32,
+    /// Minimum balance each participant must maintain during active payments (#356).
+    ///
+    /// Defaults to `0` in [`ChannelState::new`] to preserve existing behavior
+    /// for callers that do not configure a reserve.
+    pub channel_reserve: i128,
     /// Active HTLCs in this channel
     pub htlcs: Map<Val, Val>,
 }
 
 impl ChannelState {
+    // Mirrors the on-chain channel fields one-for-one.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         env: &Env,
         channel_id: BytesN<32>,
@@ -47,6 +117,32 @@ impl ChannelState {
         timeout: u32,
         fee_percentage: u32,
     ) -> Self {
+        Self::with_reserve(
+            env,
+            channel_id,
+            participant_a,
+            participant_b,
+            initial_balance_a,
+            initial_balance_b,
+            timeout,
+            fee_percentage,
+            0,
+        )
+    }
+
+    /// Construct a [`ChannelState`] with an explicit per-participant reserve.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_reserve(
+        env: &Env,
+        channel_id: BytesN<32>,
+        participant_a: Address,
+        participant_b: Address,
+        initial_balance_a: i128,
+        initial_balance_b: i128,
+        timeout: u32,
+        fee_percentage: u32,
+        channel_reserve: i128,
+    ) -> Self {
         ChannelState {
             channel_id,
             participant_a,
@@ -56,34 +152,46 @@ impl ChannelState {
             total_balance: initial_balance_a + initial_balance_b,
             sequence_number: 0,
             is_cooperative_close: false,
+            close_sequence: 0,
             close_time: 0,
+            close_reason: CloseReason::NotClosed,
             timeout,
             created_at: env.ledger().timestamp(),
             fee_percentage,
+            channel_reserve,
             htlcs: Map::new(env),
         }
     }
 
-    /// Check if the channel can make a payment of given amount
+    /// Check if the channel can make a payment of given amount while maintaining its reserve.
     pub fn can_pay(&self, amount: i128, from_a: bool) -> bool {
-        if from_a {
-            self.balance_a >= amount
-        } else {
-            self.balance_b >= amount
+        if amount <= 0 {
+            return false;
         }
+        let balance = if from_a { self.balance_a } else { self.balance_b };
+        balance >= amount && balance - amount >= self.channel_reserve
     }
 
-    /// Execute a payment, updating balances
+    /// Execute a payment, updating balances after verifying sufficient funds and reserve.
     pub fn execute_payment(&mut self, amount: i128, from_a: bool) -> Result<(), &'static str> {
+        if amount <= 0 {
+            return Err("Payment amount must be positive");
+        }
         if from_a {
             if self.balance_a < amount {
                 return Err("Insufficient balance");
+            }
+            if self.balance_a - amount < self.channel_reserve {
+                return Err("Channel reserve not met");
             }
             self.balance_a -= amount;
             self.balance_b += amount;
         } else {
             if self.balance_b < amount {
                 return Err("Insufficient balance");
+            }
+            if self.balance_b - amount < self.channel_reserve {
+                return Err("Channel reserve not met");
             }
             self.balance_b -= amount;
             self.balance_a += amount;
@@ -95,7 +203,7 @@ impl ChannelState {
 
 /// Represents a payment between two parties
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payment {
     /// Amount being transferred
     pub amount: i128,
@@ -110,7 +218,7 @@ pub struct Payment {
     /// Timestamp of the payment
     pub timestamp: u64,
     /// Optional memo for the payment
-    pub memo: Option<BytesN<32>>,
+    pub memo: Option<Bytes>,
 }
 
 impl Payment {
@@ -139,7 +247,7 @@ impl Payment {
         sender: Address,
         receiver: Address,
         channel_id: BytesN<32>,
-        memo: BytesN<32>,
+        memo: Bytes,
     ) -> Self {
         Payment {
             amount,
@@ -155,7 +263,7 @@ impl Payment {
 
 /// Hash Time-Locked Contract information
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HTLCInfo {
     /// Unique identifier for this HTLC
     pub htlc_id: BytesN<32>,
@@ -284,7 +392,7 @@ impl RouteHop {
 
 /// Channel statistics and metrics
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ChannelStats {
     /// Total payments sent
     pub total_payments_sent: u64,
@@ -304,21 +412,6 @@ pub struct ChannelStats {
     pub htlcs_expired: u32,
 }
 
-impl Default for ChannelStats {
-    fn default() -> Self {
-        ChannelStats {
-            total_payments_sent: 0,
-            total_payments_received: 0,
-            total_value_sent: 0,
-            total_value_received: 0,
-            average_payment_size: 0,
-            uptime_seconds: 0,
-            htlcs_fulfilled: 0,
-            htlcs_expired: 0,
-        }
-    }
-}
-
 impl ChannelStats {
     pub fn update_on_send(&mut self, amount: i128) {
         self.total_payments_sent += 1;
@@ -332,4 +425,15 @@ impl ChannelStats {
         self.total_payments_received += 1;
         self.total_value_received += amount;
     }
+}
+
+/// A channel's HTLCs, in a shape a contract entrypoint can return.
+///
+/// Soroban rejects generic types such as `Vec<T>` in contract function
+/// signatures, so the collection is wrapped in a `#[contracttype]` struct.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HtlcList {
+    /// Every HTLC recorded on the channel, claimed or not.
+    pub entries: Vec<HTLCInfo>,
 }

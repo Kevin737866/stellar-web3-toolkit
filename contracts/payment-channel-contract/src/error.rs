@@ -1,10 +1,15 @@
 //! # Payment Channel Errors
-//! 
+//!
 //! Error types for the Stellar payment channel system.
 
-use soroban_sdk::Error;
+use soroban_sdk::{contracterror, Error};
 
 /// Payment channel specific errors
+///
+/// `#[contracterror]` is what lets `?` convert this into `soroban_sdk::Error`
+/// inside a `#[contractimpl]`, and what makes the discriminants part of the
+/// contract interface.
+#[contracterror]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u32)]
 pub enum PaymentChannelError {
@@ -66,17 +71,17 @@ pub enum PaymentChannelError {
     PathTooLong = 28,
     /// Amount exceeds maximum
     AmountExceedsMaximum = 29,
-}
-
-impl From<PaymentChannelError> for Error {
-    fn from(e: PaymentChannelError) -> Self {
-        Error::from_contract_error(e as u32)
-    }
+    /// Presented state is not newer than the channel's recorded sequence (#352)
+    StaleState = 30,
+    /// Dispute period is shorter than the protocol minimum (#353)
+    DisputePeriodTooShort = 31,
+    /// Dispute period is longer than the protocol maximum (#353)
+    DisputePeriodTooLong = 32,
 }
 
 impl TryFrom<u32> for PaymentChannelError {
     type Error = Error;
-    
+
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             1 => Ok(PaymentChannelError::ChannelNotFound),
@@ -108,6 +113,9 @@ impl TryFrom<u32> for PaymentChannelError {
             27 => Ok(PaymentChannelError::RoutingFailed),
             28 => Ok(PaymentChannelError::PathTooLong),
             29 => Ok(PaymentChannelError::AmountExceedsMaximum),
+            30 => Ok(PaymentChannelError::StaleState),
+            31 => Ok(PaymentChannelError::DisputePeriodTooShort),
+            32 => Ok(PaymentChannelError::DisputePeriodTooLong),
             _ => Err(Error::from_contract_error(value)),
         }
     }
@@ -146,6 +154,13 @@ impl PaymentChannelError {
             PaymentChannelError::RoutingFailed => "Routing failed",
             PaymentChannelError::PathTooLong => "Payment path too long",
             PaymentChannelError::AmountExceedsMaximum => "Amount exceeds maximum allowed",
+            PaymentChannelError::StaleState => "State is older than the recorded sequence",
+            PaymentChannelError::DisputePeriodTooShort => {
+                "Dispute period is shorter than the protocol minimum"
+            }
+            PaymentChannelError::DisputePeriodTooLong => {
+                "Dispute period is longer than the protocol maximum"
+            }
         }
     }
 }

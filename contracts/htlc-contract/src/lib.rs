@@ -46,6 +46,9 @@ pub struct HtlcContract;
 
 #[contractimpl]
 impl HtlcContract {
+    // The argument list *is* the contract interface for creating a swap; there is no
+    // sensible parameter object to collapse it into.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_swap(
         env: Env,
         participant: Address,
@@ -64,7 +67,7 @@ impl HtlcContract {
         let mut id_bytes = Bytes::new(&env);
         id_bytes.extend_from_array(&hash_lock.to_array());
         let seq_bytes = current_ledger.to_be_bytes();
-        id_bytes.append(&mut Bytes::from_slice(&env, &seq_bytes));
+        id_bytes.append(&Bytes::from_slice(&env, &seq_bytes));
         let swap_id: BytesN<32> = env.crypto().sha256(&id_bytes).into();
 
         let atomic_swap = AtomicSwap {
@@ -81,7 +84,9 @@ impl HtlcContract {
             created_at: current_ledger,
         };
 
-        env.storage().instance().set(&DataKey::Swap(swap_id.clone()), &atomic_swap);
+        env.storage()
+            .instance()
+            .set(&DataKey::Swap(swap_id.clone()), &atomic_swap);
 
         env.events().publish(
             ("swap_created", swap_id.clone()),
@@ -109,7 +114,10 @@ impl HtlcContract {
         );
 
         let current_ledger = env.ledger().sequence();
-        require!(current_ledger <= atomic_swap.timeout_ledger, "swap timed out");
+        require!(
+            current_ledger <= atomic_swap.timeout_ledger,
+            "swap timed out"
+        );
 
         let computed_hash: BytesN<32> = env.crypto().sha256(&preimage).into();
         require!(computed_hash == atomic_swap.hash_lock, "invalid preimage");
@@ -120,8 +128,7 @@ impl HtlcContract {
             .instance()
             .set(&DataKey::Swap(swap_id.clone()), &atomic_swap);
 
-        env.events()
-            .publish(("swap_completed", swap_id), ());
+        env.events().publish(("swap_completed", swap_id), ());
     }
 
     pub fn refund_swap(env: Env, swap_id: BytesN<32>) {
@@ -162,8 +169,14 @@ impl HtlcContract {
             .unwrap_or_else(|| panic!("swap not found"))
     }
 
-    pub fn get_active_swaps(_env: Env, _participant: Address) -> Vec<BytesN<32>> {
-        Vec::new(&_env)
+    /// Not implemented yet: no index of per-participant swaps is kept.
+    ///
+    /// `participant` is named rather than `_participant` because `contractimpl`
+    /// generates a client that passes it through, which would trip
+    /// `used_underscore_binding`; the explicit discard documents the intent.
+    pub fn get_active_swaps(env: Env, participant: Address) -> Vec<BytesN<32>> {
+        let _ = participant;
+        Vec::new(&env)
     }
 
     pub fn can_complete(env: Env, swap_id: BytesN<32>) -> bool {

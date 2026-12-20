@@ -1,15 +1,15 @@
 //! # Network Module
-//! 
+//!
 //! Network topology generation and management for the simulator.
 
-use crate::{SimulatorConfig, SimulatedNode};
-use channel_router::{NetworkGraph, Node, Channel};
-use std::collections::{HashMap, HashSet};
+use crate::{SimulatedNode, SimulatorConfig};
+use channel_router::{Channel, NetworkGraph, Node};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// Network topology types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TopologyType {
     /// Random graph topology
     Random,
@@ -43,7 +43,7 @@ impl NetworkTopology {
             topology_type,
         }
     }
-    
+
     /// Generate a network with the specified topology
     pub fn generate<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         match self.topology_type {
@@ -56,102 +56,139 @@ impl NetworkTopology {
             TopologyType::Ring => self.generate_ring(rng),
         }
     }
-    
+
     /// Generate a random topology
-    fn generate_random<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
+    fn generate_random<R: Rng>(
+        &self,
+        rng: &mut R,
+    ) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
         let mut node_ids = Vec::new();
-        
+
         // Create nodes
         for i in 0..self.config.num_nodes {
-            let node_id = format!("node_{:03}", i);
+            let node_id = format!("node_{i:03}");
             let node = Node {
                 id: node_id.clone(),
                 public_key: Self::random_bytes(32, rng),
-                alias: Some(format!("Node {}", i)),
+                alias: Some(format!("Node {i}")),
                 online: true,
                 last_seen: 0,
                 features: channel_router::NodeFeatures::default(),
             };
-            
+
             graph.add_node(node.clone());
-            nodes.insert(node_id.clone(), SimulatedNode {
-                node,
-                balance: 0,
-                channels: HashSet::new(),
-            });
+            nodes.insert(
+                node_id.clone(),
+                SimulatedNode {
+                    node,
+                    balance: 0,
+                    channels: HashSet::new(),
+                },
+            );
             node_ids.push(node_id);
         }
-        
-        // Create random edges
-        let target_edges = (self.config.num_nodes as f64 * self.config.avg_channels_per_node / 2.0) as usize;
+
+        // Create random edges. A random pair can only be drawn once, so the
+        // target is capped at the number of distinct pairs and the retry loop
+        // is bounded: asking for more edges than the node count allows would
+        // otherwise spin forever once the space of pairs is exhausted.
+        let max_possible_edges =
+            self.config.num_nodes * self.config.num_nodes.saturating_sub(1) / 2;
+        let target_edges =
+            ((self.config.num_nodes as f64 * self.config.avg_channels_per_node / 2.0) as usize)
+                .min(max_possible_edges);
+        let max_attempts = target_edges * 20 + 100;
         let mut edges_created = 0;
-        
-        while edges_created < target_edges {
+        let mut attempts = 0;
+
+        while edges_created < target_edges && attempts < max_attempts {
+            attempts += 1;
+
             let a = rng.gen_range(0..node_ids.len());
             let b = rng.gen_range(0..node_ids.len());
-            
+
             if a == b {
                 continue;
             }
-            
+
             let node_a = &node_ids[a];
             let node_b = &node_ids[b];
-            
-            // Check if edge exists
-            if nodes.get(node_a).map(|n| n.channels.contains(node_b)).unwrap_or(false) {
+
+            // Check whether the two endpoints are already joined. Testing
+            // whether *any* node is connected to both of them would reject
+            // pairs that are in fact unconnected, and would not stop a
+            // duplicate edge from being created.
+            if nodes
+                .get(node_a)
+                .is_some_and(|n| n.channels.contains(node_b))
+            {
                 continue;
             }
-            
+
             // Create channel
             let capacity = self.random_capacity(rng);
             let balance = (capacity as f64 * self.config.avg_balance_percent) as i128;
-            
+
             let channel = self.create_channel(
-                format!("ch_{:06}", edges_created),
+                format!("ch_{edges_created:06}"),
                 node_a.clone(),
                 node_b.clone(),
                 balance,
                 capacity - balance,
             );
-            
+
             graph.add_channel(channel.clone());
-            
-            nodes.get_mut(node_a).unwrap().channels.insert(node_b.clone());
-            nodes.get_mut(node_b).unwrap().channels.insert(node_a.clone());
-            
+
+            nodes
+                .get_mut(node_a)
+                .unwrap()
+                .channels
+                .insert(node_b.clone());
+            nodes
+                .get_mut(node_b)
+                .unwrap()
+                .channels
+                .insert(node_a.clone());
+
             edges_created += 1;
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Generate a scale-free network (Barabási-Albert model)
-    fn generate_scale_free<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
+    fn generate_scale_free<R: Rng>(
+        &self,
+        rng: &mut R,
+    ) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
         let node_ids: Vec<String> = (0..self.config.num_nodes)
             .map(|i| {
-                let id = format!("node_{:03}", i);
+                let id = format!("node_{i:03}");
                 let node = Node {
                     id: id.clone(),
                     public_key: Self::random_bytes(32, rng),
-                    alias: Some(format!("Node {}", i)),
+                    alias: Some(format!("Node {i}")),
                     online: true,
                     last_seen: 0,
                     features: channel_router::NodeFeatures::default(),
                 };
                 graph.add_node(node.clone());
-                nodes.insert(id.clone(), SimulatedNode {
-                    node,
-                    balance: 0,
-                    channels: HashSet::new(),
-                });
+                nodes.insert(
+                    id.clone(),
+                    SimulatedNode {
+                        node,
+                        balance: 0,
+                        channels: HashSet::new(),
+                    },
+                );
                 id
             })
             .collect();
-        
+
         // Start with a small complete graph
         let m0 = 3.min(self.config.num_nodes);
         for i in 0..m0 {
@@ -159,67 +196,104 @@ impl NetworkTopology {
                 self.add_edge(&node_ids[i], &node_ids[j], &mut graph, &mut nodes, rng);
             }
         }
-        
-        // Add remaining nodes with preferential attachment
+
+        // Add remaining nodes with preferential attachment.
+        //
+        // Candidates are drawn from `node_ids[..i]` rather than from the node
+        // map: `HashMap` iteration order is randomly seeded per process, so
+        // drawing from it made the same seed produce a different topology on
+        // every run, which is fatal for a fuzzer whose failures have to be
+        // replayable.
         let m = 2.min(self.config.avg_channels_per_node as usize / 2);
         for i in m0..self.config.num_nodes {
-            let mut targets = HashSet::new();
-            
+            let mut targets: Vec<String> = Vec::with_capacity(m);
+
             while targets.len() < m {
-                // Select target with probability proportional to degree
-                let total_degree: usize = nodes.values()
-                    .map(|n| n.channels.len())
-                    .sum();
-                
-                if total_degree == 0 {
-                    // Fallback to random
-                    let j = rng.gen_range(0..i);
-                    targets.insert(node_ids[j].clone());
+                // Only nodes that have not been picked yet may be drawn, and
+                // the draw is weighted by degree. Selecting from all eligible
+                // nodes instead can return the same node forever -- a single
+                // hub can hold every edge, giving it probability 1 -- so the
+                // loop would never collect `m` distinct targets.
+                let eligible: Vec<&String> = node_ids[..i]
+                    .iter()
+                    .filter(|id| !targets.contains(id))
+                    .collect();
+
+                if eligible.is_empty() {
+                    break;
+                }
+
+                let total_degree: usize = eligible.iter().map(|id| nodes[*id].channels.len()).sum();
+
+                let chosen = if total_degree == 0 {
+                    // Nothing is connected yet: pick uniformly.
+                    eligible[rng.gen_range(0..eligible.len())].clone()
                 } else {
+                    // Walk the eligible nodes in order and take the one whose
+                    // slice contains the draw. The bound must be tested
+                    // *before* subtracting: `r` is unsigned, so the previous
+                    // `r -= degree; if r < 0` underflowed and its `< 0` test
+                    // could never be true, leaving this branch a guaranteed
+                    // panic in debug builds and a silently biased choice in
+                    // release.
                     let mut r = rng.gen_range(0..total_degree);
-                    for (j, node) in nodes.iter().take(i) {
-                        r -= node.channels.len();
-                        if r < 0 {
-                            targets.insert(j.clone());
+                    let mut picked = None;
+                    for id in &eligible {
+                        let degree = nodes[*id].channels.len();
+                        if r < degree {
+                            picked = Some((*id).clone());
                             break;
                         }
+                        r -= degree;
                     }
-                }
+
+                    // Defensive: a zero-degree node cannot absorb the draw, so
+                    // fall back rather than spin.
+                    picked.unwrap_or_else(|| eligible[rng.gen_range(0..eligible.len())].clone())
+                };
+
+                targets.push(chosen);
             }
-            
+
             for target in targets {
                 self.add_edge(&node_ids[i], &target, &mut graph, &mut nodes, rng);
             }
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Generate a small-world network (Watts-Strogatz model)
-    fn generate_small_world<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
+    fn generate_small_world<R: Rng>(
+        &self,
+        rng: &mut R,
+    ) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
         let node_ids: Vec<String> = (0..self.config.num_nodes)
             .map(|i| {
-                let id = format!("node_{:03}", i);
+                let id = format!("node_{i:03}");
                 let node = Node {
                     id: id.clone(),
                     public_key: Self::random_bytes(32, rng),
-                    alias: Some(format!("Node {}", i)),
+                    alias: Some(format!("Node {i}")),
                     online: true,
                     last_seen: 0,
                     features: channel_router::NodeFeatures::default(),
                 };
                 graph.add_node(node.clone());
-                nodes.insert(id.clone(), SimulatedNode {
-                    node,
-                    balance: 0,
-                    channels: HashSet::new(),
-                });
+                nodes.insert(
+                    id.clone(),
+                    SimulatedNode {
+                        node,
+                        balance: 0,
+                        channels: HashSet::new(),
+                    },
+                );
                 id
             })
             .collect();
-        
+
         // Create ring lattice
         let k = (2.0 * self.config.avg_channels_per_node).ceil() as usize;
         for i in 0..self.config.num_nodes {
@@ -228,42 +302,72 @@ impl NetworkTopology {
                 self.add_edge(&node_ids[i], &node_ids[target], &mut graph, &mut nodes, rng);
             }
         }
-        
-        // Rewire edges with probability
+
+        // Rewire edges with probability.
+        //
+        // Each undirected edge appears twice in the per-node channel sets, so
+        // it has to be visited once: iterating every half-edge would remove the
+        // same edge twice and pick two unrelated new neighbours for it.
         let p = 0.1; // Rewiring probability
-        let edges: Vec<(String, String)> = nodes.values()
+        let mut edges: Vec<(String, String)> = nodes
+            .values()
             .flat_map(|n| n.channels.iter().map(|c| (n.node.id.clone(), c.clone())))
+            .filter(|(a, b)| a < b)
             .collect();
-        
+        edges.sort();
+
         for (source, target) in edges {
+            // A previous rewire may already have removed this edge.
+            if !nodes
+                .get(&source)
+                .is_some_and(|n| n.channels.contains(&target))
+            {
+                continue;
+            }
+
             if rng.gen::<f64>() < p {
-                // Remove edge
+                // Remove the edge, taking the channel id from the adjacency
+                // list rather than rebuilding it: `add_edge` names channels
+                // after the endpoint order it was called with, so a
+                // reconstructed id can point at the wrong channel (or at
+                // nothing) and leave the edge in the graph.
+                let channel_id = graph
+                    .adjacency
+                    .get(&source)
+                    .and_then(|neighbours| neighbours.get(&target))
+                    .cloned();
+
                 nodes.get_mut(&source).unwrap().channels.remove(&target);
                 nodes.get_mut(&target).unwrap().channels.remove(&source);
-                graph.remove_channel(&format!("{}_{}", source, target));
-                
+
+                if let Some(channel_id) = channel_id {
+                    graph.remove_channel(&channel_id);
+                }
+
                 // Add random new edge
                 let new_target = node_ids[rng.gen_range(0..self.config.num_nodes)].clone();
-                if new_target != source && !nodes.get(&source).unwrap().channels.contains(&new_target) {
+                if new_target != source
+                    && !nodes.get(&source).unwrap().channels.contains(&new_target)
+                {
                     self.add_edge(&source, &new_target, &mut graph, &mut nodes, rng);
                 }
             }
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Generate a grid topology
     fn generate_grid<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
-        
+
         let size = (self.config.num_nodes as f64).sqrt().ceil() as usize;
         let mut node_ids = Vec::new();
-        
+
         // Create nodes in a grid
         for i in 0..self.config.num_nodes {
-            let node_id = format!("node_{:03}", i);
+            let node_id = format!("node_{i:03}");
             let node = Node {
                 id: node_id.clone(),
                 public_key: Self::random_bytes(32, rng),
@@ -272,40 +376,52 @@ impl NetworkTopology {
                 last_seen: 0,
                 features: channel_router::NodeFeatures::default(),
             };
-            
+
             graph.add_node(node.clone());
-            nodes.insert(node_id.clone(), SimulatedNode {
-                node,
-                balance: 0,
-                channels: HashSet::new(),
-            });
+            nodes.insert(
+                node_id.clone(),
+                SimulatedNode {
+                    node,
+                    balance: 0,
+                    channels: HashSet::new(),
+                },
+            );
             node_ids.push(node_id);
         }
-        
-        // Connect to neighbors
+
+        // Connect to neighbors.
+        //
+        // The grid is row-major with a possibly partial last row, so being in
+        // the last column does not imply the node to the right exists: the
+        // index still has to be inside `num_nodes`. Testing `col + 1 < size`
+        // alone indexes past the end of `node_ids` whenever the last row is
+        // short (or whenever there is only one row).
         for i in 0..self.config.num_nodes {
-            let row = i / size;
-            let col = i % size;
-            
             // Right neighbor
-            if col + 1 < size {
+            if i + 1 < self.config.num_nodes && (i % size) + 1 < size {
                 self.add_edge(&node_ids[i], &node_ids[i + 1], &mut graph, &mut nodes, rng);
             }
-            
+
             // Bottom neighbor
-            if row + 1 < size {
-                self.add_edge(&node_ids[i], &node_ids[i + size], &mut graph, &mut nodes, rng);
+            if i + size < self.config.num_nodes {
+                self.add_edge(
+                    &node_ids[i],
+                    &node_ids[i + size],
+                    &mut graph,
+                    &mut nodes,
+                    rng,
+                );
             }
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Generate a star topology
     fn generate_star<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
-        
+
         // Create hub node
         let hub_id = "node_000".to_string();
         let hub = Node {
@@ -317,61 +433,70 @@ impl NetworkTopology {
             features: channel_router::NodeFeatures::default(),
         };
         graph.add_node(hub.clone());
-        nodes.insert(hub_id.clone(), SimulatedNode {
-            node: hub,
-            balance: 0,
-            channels: HashSet::new(),
-        });
-        
+        nodes.insert(
+            hub_id.clone(),
+            SimulatedNode {
+                node: hub,
+                balance: 0,
+                channels: HashSet::new(),
+            },
+        );
+
         // Create spoke nodes
         for i in 1..self.config.num_nodes {
-            let node_id = format!("node_{:03}", i);
+            let node_id = format!("node_{i:03}");
             let node = Node {
                 id: node_id.clone(),
                 public_key: Self::random_bytes(32, rng),
-                alias: Some(format!("Spoke {}", i)),
+                alias: Some(format!("Spoke {i}")),
                 online: true,
                 last_seen: 0,
                 features: channel_router::NodeFeatures::default(),
             };
-            
+
             graph.add_node(node.clone());
-            nodes.insert(node_id.clone(), SimulatedNode {
-                node,
-                balance: 0,
-                channels: HashSet::new(),
-            });
-            
+            nodes.insert(
+                node_id.clone(),
+                SimulatedNode {
+                    node,
+                    balance: 0,
+                    channels: HashSet::new(),
+                },
+            );
+
             // Connect to hub
             self.add_edge(&hub_id, &node_id, &mut graph, &mut nodes, rng);
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Generate a line topology
     fn generate_line<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
-        
+
         for i in 0..self.config.num_nodes {
-            let node_id = format!("node_{:03}", i);
+            let node_id = format!("node_{i:03}");
             let node = Node {
                 id: node_id.clone(),
                 public_key: Self::random_bytes(32, rng),
-                alias: Some(format!("Node {}", i)),
+                alias: Some(format!("Node {i}")),
                 online: true,
                 last_seen: 0,
                 features: channel_router::NodeFeatures::default(),
             };
-            
+
             graph.add_node(node.clone());
-            nodes.insert(node_id.clone(), SimulatedNode {
-                node,
-                balance: 0,
-                channels: HashSet::new(),
-            });
-            
+            nodes.insert(
+                node_id.clone(),
+                SimulatedNode {
+                    node,
+                    balance: 0,
+                    channels: HashSet::new(),
+                },
+            );
+
             // Connect to previous node
             if i > 0 {
                 self.add_edge(
@@ -383,49 +508,52 @@ impl NetworkTopology {
                 );
             }
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Generate a ring topology
     fn generate_ring<R: Rng>(&self, rng: &mut R) -> (NetworkGraph, HashMap<String, SimulatedNode>) {
         let mut graph = NetworkGraph::new();
         let mut nodes = HashMap::new();
-        
+
         for i in 0..self.config.num_nodes {
-            let node_id = format!("node_{:03}", i);
+            let node_id = format!("node_{i:03}");
             let node = Node {
                 id: node_id.clone(),
                 public_key: Self::random_bytes(32, rng),
-                alias: Some(format!("Node {}", i)),
+                alias: Some(format!("Node {i}")),
                 online: true,
                 last_seen: 0,
                 features: channel_router::NodeFeatures::default(),
             };
-            
+
             graph.add_node(node.clone());
-            nodes.insert(node_id.clone(), SimulatedNode {
-                node,
-                balance: 0,
-                channels: HashSet::new(),
-            });
+            nodes.insert(
+                node_id.clone(),
+                SimulatedNode {
+                    node,
+                    balance: 0,
+                    channels: HashSet::new(),
+                },
+            );
         }
-        
+
         // Connect in a ring
         for i in 0..self.config.num_nodes {
             let next = (i + 1) % self.config.num_nodes;
             self.add_edge(
-                &format!("node_{:03}", i),
-                &format!("node_{:03}", next),
+                &format!("node_{i:03}"),
+                &format!("node_{next:03}"),
                 &mut graph,
                 &mut nodes,
                 rng,
             );
         }
-        
+
         (graph, nodes)
     }
-    
+
     /// Add an edge between two nodes
     fn add_edge<R: Rng>(
         &self,
@@ -438,23 +566,42 @@ impl NetworkTopology {
         if node_a == node_b {
             return;
         }
-        
+
+        // Idempotent: the lattice, ring and grid generators all reach the same
+        // pair from both ends, and a second channel between a pair leaves the
+        // adjacency map (one entry per neighbour) disagreeing with the channel
+        // set about how the network is wired.
+        if nodes
+            .get(node_a)
+            .is_some_and(|node| node.channels.contains(node_b))
+        {
+            return;
+        }
+
         let capacity = self.random_capacity(rng);
         let balance = (capacity as f64 * self.config.avg_balance_percent) as i128;
-        
+
         let channel = self.create_channel(
-            format!("ch_{}_{}", node_a, node_b),
+            format!("ch_{node_a}_{node_b}"),
             node_a.to_string(),
             node_b.to_string(),
             balance,
             capacity - balance,
         );
-        
+
         graph.add_channel(channel);
-        nodes.get_mut(node_a).unwrap().channels.insert(node_b.to_string());
-        nodes.get_mut(node_b).unwrap().channels.insert(node_a.to_string());
+        nodes
+            .get_mut(node_a)
+            .unwrap()
+            .channels
+            .insert(node_b.to_string());
+        nodes
+            .get_mut(node_b)
+            .unwrap()
+            .channels
+            .insert(node_a.to_string());
     }
-    
+
     /// Create a channel with the given parameters
     fn create_channel(
         &self,
@@ -480,12 +627,12 @@ impl NetworkTopology {
             age_seconds: 0,
         }
     }
-    
+
     /// Generate a random capacity
     fn random_capacity<R: Rng>(&self, rng: &mut R) -> i128 {
         rng.gen_range(self.config.min_channel_capacity..self.config.max_channel_capacity)
     }
-    
+
     /// Generate random bytes
     fn random_bytes(len: usize, rng: &mut impl Rng) -> Vec<u8> {
         (0..len).map(|_| rng.gen()).collect()

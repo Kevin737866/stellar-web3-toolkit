@@ -27,7 +27,7 @@ fn linear_graph() -> NetworkGraph {
             capacity_b_to_a: 1_000_000,
             base_fee: 10,
             fee_rate: 0,
-            cltv_delta: 0,
+            cltv_delta: 40,
             min_htlc_size: 1,
             max_htlc_size: 1_000_000,
             htlcs_in_flight: 0,
@@ -47,6 +47,7 @@ fn request(max_fee_budget: Option<i128>) -> RouteRequest {
         max_hops: Some(5),
         find_any: false,
         payment_metadata: None,
+        excluded_unavailable: Vec::new(),
     }
 }
 

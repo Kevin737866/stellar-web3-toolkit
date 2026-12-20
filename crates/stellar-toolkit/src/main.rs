@@ -1,24 +1,16 @@
 //! Stellar Web3 Toolkit — builds and tests Soroban AMM workspace contracts.
+//!
+//! The binary is deliberately thin: every module lives in the library, so the
+//! CLI and `stellar_toolkit::*` consumers can never disagree about which
+//! modules exist. This file used to re-declare its own `mod` list, which
+//! silently dropped modules that the CLI itself referenced.
 use clap::Parser;
+use stellar_toolkit::cli::App;
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-mod cli;
-mod error;
-mod wallet;
-
-use crate::cli::ToolkitCommand;
-use crate::error::Result;
-
-#[derive(Parser)]
-#[command(name = "stellar-toolkit", version, about = "Build and test Soroban AMM contracts")]
-struct App {
-    #[command(subcommand)]
-    cmd: ToolkitCommand,
-}
-
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     tracing_subscriber::registry()
         .with(tracing_subscriber::EnvFilter::from_default_env())
         .with(tracing_subscriber::fmt::layer())
@@ -26,6 +18,16 @@ async fn main() -> Result<()> {
 
     let app = App::parse();
     info!("{:?}", app.cmd);
-    app.cmd.run()?;
-    Ok(())
+    if let Err(error) = app.cmd.run() {
+        // Issue #331: this is the last place an error message leaves the
+        // process, so it is redacted here rather than at every construction
+        // site. A failure that quotes the offending value — a secret key pasted
+        // where an account id belonged, say — would otherwise print that value
+        // into a terminal, a CI log or a shell transcript.
+        //
+        // `Display` (not `Debug`) is used so the output is one actionable line
+        // instead of the enum variant's debug representation.
+        eprintln!("Error: {}", error.redacted());
+        std::process::exit(1);
+    }
 }
