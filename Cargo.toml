@@ -23,6 +23,7 @@ members = [
     "contracts/airdrop-merkle",
     "contracts/token-locker",
     "contracts/bridge-pause-guard",
+    "contracts/governance",
     "contracts/yield-farm",
 ]
 
