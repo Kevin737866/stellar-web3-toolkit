@@ -209,7 +209,11 @@ pub struct RouteRequest {
     pub destination: String,
     /// Amount to route
     pub amount: i128,
-    /// Maximum fee budget (optional)
+    /// Maximum cumulative fee budget (optional).
+    ///
+    /// The sum of the fees of all hops in the route must not exceed this
+    /// value. Routes whose cumulative fees exceed the budget are rejected
+    /// with [`RoutingError::FeeExceedsBudget`].
     pub max_fee_budget: Option<i128>,
     /// Maximum hops (optional)
     pub max_hops: Option<usize>,

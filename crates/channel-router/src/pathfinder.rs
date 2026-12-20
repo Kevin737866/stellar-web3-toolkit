@@ -63,7 +63,7 @@ impl Pathfinder {
             let (final_cost, path) = dist.get(&node).unwrap().clone();
             
             if node == request.destination {
-                return self.build_route(path, request.amount);
+                return self.build_route(path, request);
             }
             
             if cost > final_cost {
@@ -93,13 +93,9 @@ impl Pathfinder {
                         let fee = self.calculate_fee(channel, current_amount);
                         let new_cost = cost + fee;
                         
-                        // Fee budget check
-                        if let Some(max_fee) = request.max_fee_budget {
-                            if fee > max_fee {
-                                continue;
-                            }
-                        }
-                        
+                        // The cumulative fee budget is enforced when the route is
+                        // built so that an over-budget route returns an explicit
+                        // FeeExceedsBudget error instead of NoPathFound.
                         let mut new_path = path.clone();
                         new_path.push(RouteHop::new(
                             (*channel_id).clone(),
@@ -147,7 +143,7 @@ impl Pathfinder {
         
         while let Some((current, Reverse(_))) = open_set.pop() {
             if current == request.destination {
-                return self.reconstruct_route_astar(&came_from, &request.source, &request.destination, request.amount);
+                return self.reconstruct_route_astar(&came_from, &request.source, &request.destination, request);
             }
             
             let current_g = *g_score.get(&current).unwrap();
@@ -211,7 +207,7 @@ impl Pathfinder {
         
         while let Some((current, mut path)) = queue.pop_front() {
             if current == request.destination {
-                return self.build_route(path, request.amount);
+                return self.build_route(path, request);
             }
             
             if path.len() >= self.max_hops {
@@ -347,7 +343,7 @@ impl Pathfinder {
             });
         }
         
-        self.build_route(path, request.amount)
+        self.build_route(path, request)
     }
     
     fn calculate_fee(&self, channel: &crate::Channel, amount: i128) -> i128 {
@@ -374,15 +370,42 @@ impl Pathfinder {
         let mut amount = initial_amount;
         let mut current = _node.to_string();
         
-        while let Some((_, hop)) = came_from.get(&current) {
+        while let Some((prev, hop)) = came_from.get(&current) {
             amount += hop.fee;
-            current = current.clone();
+            current = prev.clone();
         }
         
         amount
     }
     
-    fn build_route(&self, path: Vec<RouteHop>, amount: i128) -> Result<Route, RoutingError> {
+    /// Validate that the cumulative fees of a route fit both the request's
+    /// explicit fee budget and the pathfinder's maximum fee percentage.
+    fn validate_fee_budget(
+        &self,
+        total_fees: i128,
+        request: &RouteRequest,
+    ) -> Result<(), RoutingError> {
+        if let Some(budget) = request.max_fee_budget {
+            if total_fees > budget {
+                return Err(RoutingError::FeeExceedsBudget {
+                    fee: total_fees,
+                    budget,
+                });
+            }
+        }
+        
+        let max_fee = (request.amount as f64 * self.max_fee_percent / 100.0) as i128;
+        if total_fees > max_fee {
+            return Err(RoutingError::FeeExceedsBudget {
+                fee: total_fees,
+                budget: max_fee,
+            });
+        }
+        
+        Ok(())
+    }
+    
+    fn build_route(&self, path: Vec<RouteHop>, request: &RouteRequest) -> Result<Route, RoutingError> {
         if path.is_empty() {
             return Err(RoutingError::NoPathFound {
                 origin: "unknown".to_string(),
@@ -391,14 +414,9 @@ impl Pathfinder {
         }
         
         let total_fees: i128 = path.iter().map(|h| h.fee).sum();
-        let max_fee = (amount as f64 * self.max_fee_percent / 100.0) as i128;
+        let amount = request.amount;
         
-        if total_fees > max_fee {
-            return Err(RoutingError::FeeExceedsBudget {
-                fee: total_fees,
-                budget: max_fee,
-            });
-        }
+        self.validate_fee_budget(total_fees, request)?;
         
         Ok(Route {
             hops: path,
@@ -422,7 +440,7 @@ impl Pathfinder {
         came_from: &FxHashMap<String, (String, RouteHop)>,
         source: &str,
         destination: &str,
-        amount: i128,
+        request: &RouteRequest,
     ) -> Result<Route, RoutingError> {
         let mut path = Vec::new();
         let mut current = destination.to_string();
@@ -447,10 +465,12 @@ impl Pathfinder {
             });
         }
         
+        self.validate_fee_budget(total_fees, request)?;
+        
         Ok(Route {
             hops: path,
             total_fees,
-            total_amount: amount,
+            total_amount: request.amount,
             success_probability: 0.9,
             metadata: crate::RouteMetadata {
                 created_at: std::time::SystemTime::now()
@@ -468,5 +488,139 @@ impl Pathfinder {
 impl Default for Pathfinder {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Channel, Node, NodeFeatures};
+
+    fn linear_graph() -> NetworkGraph {
+        let mut graph = NetworkGraph::new();
+        for id in ["alice", "bob", "carol"] {
+            graph.add_node(Node {
+                id: id.to_string(),
+                public_key: vec![1],
+                alias: None,
+                online: true,
+                last_seen: 0,
+                features: NodeFeatures::default(),
+            });
+        }
+        for (id, node_a, node_b) in [("ch1", "alice", "bob"), ("ch2", "bob", "carol")] {
+            graph.add_channel(Channel {
+                id: id.to_string(),
+                node_a: node_a.to_string(),
+                node_b: node_b.to_string(),
+                capacity_a_to_b: 1_000_000,
+                capacity_b_to_a: 1_000_000,
+                base_fee: 10,
+                fee_rate: 0,
+                cltv_delta: 0,
+                min_htlc_size: 1,
+                max_htlc_size: 1_000_000,
+                htlcs_in_flight: 0,
+                enabled: true,
+                age_seconds: 0,
+            });
+        }
+        graph
+    }
+
+    fn request(max_fee_budget: Option<i128>) -> RouteRequest {
+        RouteRequest {
+            source: "alice".to_string(),
+            destination: "carol".to_string(),
+            amount: 1000,
+            max_fee_budget,
+            max_hops: Some(5),
+            find_any: false,
+            payment_metadata: None,
+        }
+    }
+
+    #[test]
+    fn test_dijkstra_rejects_cumulative_fee_over_budget() {
+        let pathfinder = Pathfinder::new();
+        let graph = linear_graph();
+        // Each hop costs 10 (within budget), but the cumulative fee is 20 (over budget).
+        let err = pathfinder
+            .find_route_dijkstra(&graph, &request(Some(15)))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RoutingError::FeeExceedsBudget {
+                fee: 20,
+                budget: 15,
+            }
+        );
+    }
+
+    #[test]
+    fn test_dijkstra_accepts_cumulative_fee_equal_to_budget() {
+        let pathfinder = Pathfinder::new();
+        let graph = linear_graph();
+        let route = pathfinder
+            .find_route_dijkstra(&graph, &request(Some(20)))
+            .unwrap();
+        assert_eq!(route.total_fees, 20);
+        assert_eq!(route.hops.len(), 2);
+    }
+
+    #[test]
+    fn test_astar_rejects_cumulative_fee_over_budget() {
+        let pathfinder = Pathfinder::new();
+        let graph = linear_graph();
+        let err = pathfinder
+            .find_route_astar(&graph, &request(Some(15)))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RoutingError::FeeExceedsBudget {
+                fee: 20,
+                budget: 15,
+            }
+        );
+        let route = pathfinder
+            .find_route_astar(&graph, &request(Some(20)))
+            .unwrap();
+        assert_eq!(route.total_fees, 20);
+    }
+
+    #[test]
+    fn test_bfs_rejects_cumulative_fee_over_budget() {
+        let pathfinder = Pathfinder::new();
+        let graph = linear_graph();
+        let err = pathfinder
+            .find_route_bfs(&graph, &request(Some(15)))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RoutingError::FeeExceedsBudget {
+                fee: 20,
+                budget: 15,
+            }
+        );
+        let route = pathfinder
+            .find_route_bfs(&graph, &request(Some(20)))
+            .unwrap();
+        assert_eq!(route.total_fees, 20);
+    }
+
+    #[test]
+    fn test_random_route_rejects_cumulative_fee_over_budget() {
+        let pathfinder = Pathfinder::new();
+        let graph = linear_graph();
+        let err = pathfinder
+            .find_random_route(&graph, &request(Some(15)))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RoutingError::FeeExceedsBudget {
+                fee: 20,
+                budget: 15,
+            }
+        );
     }
 }

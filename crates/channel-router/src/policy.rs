@@ -139,6 +139,16 @@ impl RoutingPolicy {
             });
         }
         
+        // Check the request's explicit cumulative fee budget
+        if let Some(max_fee) = request.max_fee_budget {
+            if route.total_fees > max_fee {
+                return Err(RoutingError::FeeExceedsBudget {
+                    fee: route.total_fees,
+                    budget: max_fee,
+                });
+            }
+        }
+        
         // Check amount limits
         if request.amount < self.min_amount {
             return Err(RoutingError::BelowDustLimit {
@@ -342,5 +352,42 @@ mod tests {
         let policy = RoutingPolicy::high_value();
         assert!(policy.max_fee_bps < 1000);
         assert!(!policy.prefer_low_cltv);
+    }
+
+    #[test]
+    fn test_route_meets_requirements_rejects_cumulative_fee_over_budget() {
+        let policy = RoutingPolicy::default();
+        let hop = RouteHop::new("ch1".to_string(), "bob".to_string(), 1000, 10, 0);
+        let route = Route {
+            hops: vec![hop.clone(), hop],
+            total_fees: 20,
+            total_amount: 1000,
+            success_probability: 1.0,
+            metadata: Default::default(),
+        };
+        let over_budget = RouteRequest {
+            source: "alice".to_string(),
+            destination: "carol".to_string(),
+            amount: 1000,
+            max_fee_budget: Some(15),
+            max_hops: Some(5),
+            find_any: false,
+            payment_metadata: None,
+        };
+        assert_eq!(
+            policy.route_meets_requirements(&route, &over_budget),
+            Err(RoutingError::FeeExceedsBudget {
+                fee: 20,
+                budget: 15,
+            })
+        );
+
+        let exact_budget = RouteRequest {
+            max_fee_budget: Some(20),
+            ..over_budget
+        };
+        assert!(policy
+            .route_meets_requirements(&route, &exact_budget)
+            .is_ok());
     }
 }
