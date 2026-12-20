@@ -15,6 +15,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use thiserror::Error;
 
+/// Largest channel amount Stellar can represent, in stroops (#348).
+///
+/// Stellar encodes asset amounts as signed 64-bit integers in stroops, with
+/// 7 decimal places (1 unit = 10_000_000 stroops). A channel funding amount or
+/// channel capacity above this value cannot be represented on chain, so it is
+/// rejected instead of being truncated or left to overflow.
+pub const MAX_CHANNEL_AMOUNT: i128 = i64::MAX as i128;
+
 /// Payment channel errors
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum PaymentChannelError {
@@ -82,6 +90,10 @@ pub enum PaymentChannelError {
         remaining: i128,
         reserve: i128,
     },
+
+    /// An amount exceeds the largest value Stellar can represent in stroops (#348).
+    #[error("Amount {amount} exceeds supported Stellar precision (maximum {max} stroops)")]
+    AmountExceedsPrecision { amount: i128, max: i128 },
 }
 
 /// Channel status
@@ -432,6 +444,36 @@ impl ChannelManager {
                 "Channel reserve cannot be negative".to_string(),
             ));
         }
+        if our_initial_balance > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsPrecision {
+                amount: our_initial_balance,
+                max: MAX_CHANNEL_AMOUNT,
+            });
+        }
+        if their_initial_balance > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsPrecision {
+                amount: their_initial_balance,
+                max: MAX_CHANNEL_AMOUNT,
+            });
+        }
+        if channel_reserve > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsPrecision {
+                amount: channel_reserve,
+                max: MAX_CHANNEL_AMOUNT,
+            });
+        }
+        let channel_total = our_initial_balance
+            .checked_add(their_initial_balance)
+            .ok_or(PaymentChannelError::AmountExceedsPrecision {
+                amount: i128::MAX,
+                max: MAX_CHANNEL_AMOUNT,
+            })?;
+        if channel_total > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsPrecision {
+                amount: channel_total,
+                max: MAX_CHANNEL_AMOUNT,
+            });
+        }
 
         // Generate channel ID
         let channel_id = Self::generate_channel_id(&our_address, &their_address);
@@ -503,6 +545,12 @@ impl ChannelManager {
             return Err(PaymentChannelError::InvalidState(
                 "Channel reserve cannot be negative".to_string(),
             ));
+        }
+        if channel_reserve > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsPrecision {
+                amount: channel_reserve,
+                max: MAX_CHANNEL_AMOUNT,
+            });
         }
 
         let mut channels = self.channels.write();
@@ -678,10 +726,14 @@ impl ChannelManager {
             .state
             .our_balance
             .checked_add(channel.state.their_balance)
-            .ok_or_else(|| PaymentChannelError::InvalidState("Channel balance overflow".to_string()))?;
+            .ok_or_else(|| {
+                PaymentChannelError::InvalidState("Channel balance overflow".to_string())
+            })?;
         let new_total = new_our_balance
             .checked_add(new_their_balance)
-            .ok_or_else(|| PaymentChannelError::InvalidState("Proposed balance overflow".to_string()))?;
+            .ok_or_else(|| {
+                PaymentChannelError::InvalidState("Proposed balance overflow".to_string())
+            })?;
         if new_total != expected_total {
             return Err(PaymentChannelError::InvalidState(format!(
                 "Total balance mismatch: expected {}, got {}",
@@ -1117,9 +1169,42 @@ impl ChannelManager {
         let ledger_height = self.next_ledger_height();
         check_height(channel_id, &state.history, ledger_height)?;
 
-        // Add funds to both sides (requires on-chain transaction)
-        state.state.our_balance += amount;
-        state.state.their_balance += amount;
+        // Add funds to both sides (requires on-chain transaction). Check the
+        // new balances and total before mutating so a rejected rebalance
+        // leaves the channel untouched.
+        if amount < 0 {
+            return Err(PaymentChannelError::InvalidState(
+                "Rebalance amount cannot be negative".to_string(),
+            ));
+        }
+        let new_our = state
+            .state
+            .our_balance
+            .checked_add(amount)
+            .filter(|balance| *balance <= MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsPrecision {
+                amount: state.state.our_balance.saturating_add(amount),
+                max: MAX_CHANNEL_AMOUNT,
+            })?;
+        let new_their = state
+            .state
+            .their_balance
+            .checked_add(amount)
+            .filter(|balance| *balance <= MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsPrecision {
+                amount: state.state.their_balance.saturating_add(amount),
+                max: MAX_CHANNEL_AMOUNT,
+            })?;
+        let new_total = new_our
+            .checked_add(new_their)
+            .filter(|total| *total <= MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsPrecision {
+                amount: new_our.saturating_add(new_their),
+                max: MAX_CHANNEL_AMOUNT,
+            })?;
+        let _ = new_total;
+        state.state.our_balance = new_our;
+        state.state.their_balance = new_their;
         state.state.sequence_number += 1;
         record_state(channel_id, state, ledger_height)?;
 
@@ -1191,6 +1276,12 @@ fn compute_post_payment_balances(
         return Err(PaymentChannelError::InvalidState(
             "Payment amount must be positive".to_string(),
         ));
+    }
+    if amount > MAX_CHANNEL_AMOUNT {
+        return Err(PaymentChannelError::AmountExceedsPrecision {
+            amount,
+            max: MAX_CHANNEL_AMOUNT,
+        });
     }
 
     let (sender_balance, receiver_balance) = match direction {
@@ -2181,6 +2272,7 @@ mod tests {
             closing_tx_hash: None,
             timeout: 100,
             fee_percentage: 10,
+            channel_reserve: 0,
             pending_htlcs: vec![
                 HtlcState {
                     htlc_id: "h1".to_string(),
@@ -2247,5 +2339,151 @@ mod tests {
         let manager = ChannelManager::new(Box::new(TestSigner));
         let err = manager.get_channel_status("missing").unwrap_err();
         assert!(matches!(err, PaymentChannelError::ChannelNotFound(_)));
+    }
+
+    // ── channel funding precision (#348) ─────────────────────────────────────
+
+    #[tokio::test]
+    async fn create_channel_accepts_the_maximum_supported_amount() {
+        let manager = ChannelManager::new(Box::new(TestSigner));
+        let state = manager
+            .create_channel(
+                "alice".to_string(),
+                "bob".to_string(),
+                MAX_CHANNEL_AMOUNT,
+                0,
+                100,
+                0,
+            )
+            .await
+            .expect("the maximum representable amount must be accepted");
+        assert_eq!(state.our_balance, MAX_CHANNEL_AMOUNT);
+        assert_eq!(state.their_balance, 0);
+    }
+
+    #[tokio::test]
+    async fn create_channel_rejects_an_initial_balance_above_precision() {
+        let manager = ChannelManager::new(Box::new(TestSigner));
+        let over = MAX_CHANNEL_AMOUNT + 1;
+
+        let err = manager
+            .create_channel("alice".to_string(), "bob".to_string(), over, 1_000, 100, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PaymentChannelError::AmountExceedsPrecision {
+                amount: over,
+                max: MAX_CHANNEL_AMOUNT,
+            }
+        );
+        assert!(
+            manager.get_all_channels().is_empty(),
+            "a rejected funding must not leave a channel behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_channel_rejects_a_total_above_precision() {
+        let manager = ChannelManager::new(Box::new(TestSigner));
+        let half = MAX_CHANNEL_AMOUNT / 2 + 1;
+        let total = half + half;
+        assert!(half <= MAX_CHANNEL_AMOUNT);
+        assert!(total > MAX_CHANNEL_AMOUNT);
+
+        let err = manager
+            .create_channel("alice".to_string(), "bob".to_string(), half, half, 100, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PaymentChannelError::AmountExceedsPrecision {
+                amount: total,
+                max: MAX_CHANNEL_AMOUNT,
+            }
+        );
+        assert!(manager.get_all_channels().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebalance_rejects_a_precision_overflow_without_mutating_state() {
+        let manager = ChannelManager::new(Box::new(TestSigner));
+        let state = manager
+            .create_channel("alice".to_string(), "bob".to_string(), 1_000, 1_000, 100, 0)
+            .await
+            .unwrap();
+
+        let err = manager
+            .rebalance(&state.channel_id, MAX_CHANNEL_AMOUNT)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PaymentChannelError::AmountExceedsPrecision { .. }
+        ));
+        let unchanged = manager.get_channel(&state.channel_id).unwrap();
+        assert_eq!(unchanged.our_balance, 1_000);
+        assert_eq!(unchanged.their_balance, 1_000);
+        assert_eq!(unchanged.sequence_number, 0);
+    }
+
+    #[tokio::test]
+    async fn payment_amount_above_precision_is_rejected() {
+        let (manager, channel_id) = manager_with_channel(8).await;
+
+        let err = manager
+            .execute_payment_at(
+                &channel_id,
+                MAX_CHANNEL_AMOUNT + 1,
+                PaymentDirection::ToThem,
+                10,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PaymentChannelError::AmountExceedsPrecision {
+                amount: MAX_CHANNEL_AMOUNT + 1,
+                max: MAX_CHANNEL_AMOUNT,
+            }
+        );
+        assert_eq!(manager.get_channel(&channel_id).unwrap().sequence_number, 0);
+    }
+
+    #[tokio::test]
+    async fn funding_precision_workflow_boundary_to_rejection() {
+        let manager = ChannelManager::new(Box::new(TestSigner));
+
+        // Fund a channel at the exact precision boundary.
+        let state = manager
+            .create_channel(
+                "alice".to_string(),
+                "bob".to_string(),
+                MAX_CHANNEL_AMOUNT,
+                0,
+                100,
+                0,
+            )
+            .await
+            .unwrap();
+
+        // A transfer inside the boundary still succeeds.
+        let paid = manager
+            .execute_payment(&state.channel_id, 1, PaymentDirection::ToThem)
+            .unwrap();
+        assert_eq!(paid.our_balance, MAX_CHANNEL_AMOUNT - 1);
+        assert_eq!(paid.their_balance, 1);
+
+        // A rebalance that would push a side past the boundary is refused and
+        // the payment state is kept.
+        let err = manager
+            .rebalance(&state.channel_id, MAX_CHANNEL_AMOUNT)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            PaymentChannelError::AmountExceedsPrecision { .. }
+        ));
+        let after = manager.get_channel(&state.channel_id).unwrap();
+        assert_eq!(after.our_balance, MAX_CHANNEL_AMOUNT - 1);
+        assert_eq!(after.their_balance, 1);
+        assert_eq!(after.sequence_number, 1);
     }
 }

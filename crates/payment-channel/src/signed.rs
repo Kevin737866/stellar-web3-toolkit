@@ -93,12 +93,19 @@ impl SignedChannelState {
                 self.channel_id, self.balance_a, self.balance_b
             )));
         }
-        self.balance_a.checked_add(self.balance_b).ok_or_else(|| {
+        let total = self.balance_a.checked_add(self.balance_b).ok_or_else(|| {
             PaymentChannelError::InvalidState(format!(
                 "settlement for {} overflows: {} + {}",
                 self.channel_id, self.balance_a, self.balance_b
             ))
-        })
+        })?;
+        if total > crate::MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsPrecision {
+                amount: total,
+                max: crate::MAX_CHANNEL_AMOUNT,
+            });
+        }
+        Ok(total)
     }
 
     /// Canonical digest of the signed payload.
@@ -188,5 +195,22 @@ mod tests {
             .total()
             .expect_err("the sum overflows");
         assert!(matches!(error, PaymentChannelError::InvalidState(_)));
+    }
+
+    #[test]
+    fn a_total_above_stellar_precision_is_rejected() {
+        let max = crate::MAX_CHANNEL_AMOUNT;
+        assert_eq!(state(1, max, 0).total().unwrap(), max);
+
+        let error = state(1, max, 1)
+            .total()
+            .expect_err("the total exceeds the Stellar amount range");
+        assert_eq!(
+            error,
+            PaymentChannelError::AmountExceedsPrecision {
+                amount: max + 1,
+                max,
+            }
+        );
     }
 }

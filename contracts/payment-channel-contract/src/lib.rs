@@ -36,6 +36,15 @@ pub const MIN_DISPUTE_PERIOD_SECS: u32 = 3_600;
 /// enough for any real-world dispute while remaining practically finite.
 pub const MAX_DISPUTE_PERIOD_SECS: u32 = 30 * 24 * 3_600; // 2_592_000
 
+/// Largest channel amount Stellar can represent, in stroops (#348).
+///
+/// Stellar encodes asset amounts as signed 64-bit integers in stroops, with
+/// 7 decimal places (1 unit = 10_000_000 stroops). Any funding amount, top-up,
+/// HTLC amount, or channel capacity above this value is rejected with
+/// [`PaymentChannelError::AmountExceedsMaximum`] instead of being silently
+/// truncated or left to overflow.
+pub const MAX_CHANNEL_AMOUNT: i128 = i64::MAX as i128;
+
 /// Append an address's canonical strkey encoding to `out`.
 ///
 /// `soroban-sdk` 21 exposes no accessor for an `Address`'s raw 32 bytes, so the
@@ -108,9 +117,18 @@ impl PaymentChannel {
         if initial_balance_a < 0 || initial_balance_b < 0 || channel_reserve < 0 {
             return Err(PaymentChannelError::InvalidBalance);
         }
-        initial_balance_a
+        if initial_balance_a > MAX_CHANNEL_AMOUNT
+            || initial_balance_b > MAX_CHANNEL_AMOUNT
+            || channel_reserve > MAX_CHANNEL_AMOUNT
+        {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
+        }
+        let initial_total = initial_balance_a
             .checked_add(initial_balance_b)
-            .ok_or(PaymentChannelError::BalanceMismatch)?;
+            .ok_or(PaymentChannelError::AmountExceedsMaximum)?;
+        if initial_total > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
+        }
         if initial_balance_a < channel_reserve || initial_balance_b < channel_reserve {
             return Err(PaymentChannelError::ReserveNotMet);
         }
@@ -172,6 +190,9 @@ impl PaymentChannel {
         }
         if channel_reserve < 0 {
             return Err(PaymentChannelError::InvalidBalance);
+        }
+        if channel_reserve > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
         }
         if state.balance_a < channel_reserve || state.balance_b < channel_reserve {
             return Err(PaymentChannelError::ReserveNotMet);
@@ -244,6 +265,9 @@ impl PaymentChannel {
         if new_balance_a < 0 || new_balance_b < 0 {
             return Err(PaymentChannelError::InvalidBalance);
         }
+        if new_balance_a > MAX_CHANNEL_AMOUNT || new_balance_b > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
+        }
         let new_total = new_balance_a
             .checked_add(new_balance_b)
             .ok_or(PaymentChannelError::BalanceMismatch)?;
@@ -290,6 +314,9 @@ impl PaymentChannel {
 
         if amount <= 0 {
             return Err(PaymentChannelError::InvalidHtlcAmount);
+        }
+        if amount > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
         }
 
         let current_block = env.ledger().sequence();
@@ -784,6 +811,9 @@ impl PaymentChannel {
         if top_up_amount <= 0 {
             return Err(PaymentChannelError::InvalidBalance);
         }
+        if top_up_amount > MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
+        }
 
         if participant != state.participant_a && participant != state.participant_b {
             return Err(PaymentChannelError::UnauthorizedParticipant);
@@ -791,13 +821,35 @@ impl PaymentChannel {
 
         participant.require_auth();
 
-        if participant == state.participant_a {
-            state.balance_a += top_up_amount;
+        // Validate the resulting balance and total before writing anything so
+        // a rejected top-up leaves the channel unchanged.
+        let new_balance_a = if participant == state.participant_a {
+            state
+                .balance_a
+                .checked_add(top_up_amount)
+                .filter(|balance| *balance <= MAX_CHANNEL_AMOUNT)
+                .ok_or(PaymentChannelError::AmountExceedsMaximum)?
         } else {
-            state.balance_b += top_up_amount;
-        }
+            state.balance_a
+        };
+        let new_balance_b = if participant == state.participant_b {
+            state
+                .balance_b
+                .checked_add(top_up_amount)
+                .filter(|balance| *balance <= MAX_CHANNEL_AMOUNT)
+                .ok_or(PaymentChannelError::AmountExceedsMaximum)?
+        } else {
+            state.balance_b
+        };
+        let new_total = state
+            .total_balance
+            .checked_add(top_up_amount)
+            .filter(|total| *total <= MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsMaximum)?;
 
-        state.total_balance += top_up_amount;
+        state.balance_a = new_balance_a;
+        state.balance_b = new_balance_b;
+        state.total_balance = new_total;
         state.sequence_number += 1;
 
         state::store_channel_state(&env, &channel_id, &state);
@@ -1094,5 +1146,157 @@ mod tests {
 
         let res = client.try_get_channel_status(&missing);
         assert_eq!(res, Err(Ok(PaymentChannelError::ChannelNotFound)));
+    }
+
+    // ── channel funding precision (#348) ─────────────────────────────────────
+
+    #[test]
+    fn test_initialize_accepts_maximum_supported_amount() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, PaymentChannel);
+        let client = PaymentChannelClient::new(&env, &contract_id);
+        let p_a = Address::generate(&env);
+        let p_b = Address::generate(&env);
+
+        let channel_id = client.initialize(&p_a, &p_b, &MAX_CHANNEL_AMOUNT, &0, &3_600, &0);
+        let state = client.get_channel_state(&channel_id);
+        assert_eq!(state.balance_a, MAX_CHANNEL_AMOUNT);
+        assert_eq!(state.balance_b, 0);
+        assert_eq!(state.total_balance, MAX_CHANNEL_AMOUNT);
+    }
+
+    #[test]
+    fn test_initialize_rejects_balance_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, PaymentChannel);
+        let client = PaymentChannelClient::new(&env, &contract_id);
+        let p_a = Address::generate(&env);
+        let p_b = Address::generate(&env);
+
+        let res = client.try_initialize(&p_a, &p_b, &(MAX_CHANNEL_AMOUNT + 1), &1_000, &3_600, &0);
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+        assert!(
+            env.as_contract(&contract_id, || {
+                state::get_participant_channels(&env, &p_a).is_empty()
+            }),
+            "a rejected funding must not link a channel to the participant"
+        );
+    }
+
+    #[test]
+    fn test_initialize_rejects_total_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, PaymentChannel);
+        let client = PaymentChannelClient::new(&env, &contract_id);
+        let p_a = Address::generate(&env);
+        let p_b = Address::generate(&env);
+        let half = MAX_CHANNEL_AMOUNT / 2 + 1;
+
+        let res = client.try_initialize(&p_a, &p_b, &half, &half, &3_600, &0);
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+        assert!(
+            env.as_contract(&contract_id, || {
+                state::get_participant_channels(&env, &p_a).is_empty()
+            }),
+            "a rejected funding must not link a channel to the participant"
+        );
+    }
+
+    #[test]
+    fn test_initialize_with_reserve_rejects_reserve_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, PaymentChannel);
+        let client = PaymentChannelClient::new(&env, &contract_id);
+        let p_a = Address::generate(&env);
+        let p_b = Address::generate(&env);
+
+        let res = client.try_initialize_with_reserve(
+            &p_a,
+            &p_b,
+            &0,
+            &0,
+            &3_600,
+            &0,
+            &(MAX_CHANNEL_AMOUNT + 1),
+        );
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+    }
+
+    #[test]
+    fn test_top_up_accepts_reaching_maximum_and_rejects_the_next_stroop() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, p_a, _p_b, channel_id) = setup_channel(&env);
+
+        // 1_000 in each side, total 2_000. Top up Alice so the total is exactly
+        // MAX_CHANNEL_AMOUNT.
+        let top_up = MAX_CHANNEL_AMOUNT - 2_000;
+        client.top_up(&channel_id, &top_up, &p_a);
+        let state = client.get_channel_state(&channel_id);
+        assert_eq!(state.balance_a, MAX_CHANNEL_AMOUNT - 1_000);
+        assert_eq!(state.total_balance, MAX_CHANNEL_AMOUNT);
+
+        // One more stroop would push the total past the supported precision.
+        let res = client.try_top_up(&channel_id, &1, &p_a);
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+        assert_eq!(client.get_channel_state(&channel_id), state);
+    }
+
+    #[test]
+    fn test_top_up_rejects_amount_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, p_a, _p_b, channel_id) = setup_channel(&env);
+        let before = client.get_channel_state(&channel_id);
+
+        let res = client.try_top_up(&channel_id, &(MAX_CHANNEL_AMOUNT + 1), &p_a);
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+        assert_eq!(client.get_channel_state(&channel_id), before);
+    }
+
+    #[test]
+    fn test_create_htlc_rejects_amount_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, p_a, p_b, channel_id) = setup_channel(&env);
+        let hashlock = BytesN::from_array(&env, &[7u8; 32]);
+        let timelock = env.ledger().sequence() + 20;
+        let before = client.get_channel_state(&channel_id);
+
+        let res = client.try_create_htlc(
+            &channel_id,
+            &hashlock,
+            &timelock,
+            &(MAX_CHANNEL_AMOUNT + 1),
+            &p_b,
+        );
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+        assert_eq!(client.get_channel_state(&channel_id), before);
+        let _ = p_a;
+    }
+
+    #[test]
+    fn test_update_state_rejects_balance_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, channel_id) = setup_channel(&env);
+        let sig = BytesN::from_array(&env, &[0u8; 64]);
+
+        let res = client.try_update_state(&channel_id, &(MAX_CHANNEL_AMOUNT + 1), &1, &sig, &sig);
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
+    }
+
+    #[test]
+    fn test_set_channel_reserve_rejects_value_above_precision() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _p_a, _p_b, channel_id) = setup_channel(&env);
+
+        let res = client.try_set_channel_reserve(&channel_id, &(MAX_CHANNEL_AMOUNT + 1));
+        assert_eq!(res, Err(Ok(PaymentChannelError::AmountExceedsMaximum)));
     }
 }
