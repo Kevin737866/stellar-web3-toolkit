@@ -483,6 +483,15 @@ pub enum SecurityCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Flag contract entrypoints without a visible authorization check (issue #114)
+    AccessControl {
+        /// Rust source roots; defaults to `contracts` in the workspace
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+        /// Print the report as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1797,6 +1806,31 @@ fn run_security(cmd: &SecurityCommand) -> Result<()> {
                 return Err(ToolkitError::ExecutionError(format!(
                     "{} audit allowlist error(s)",
                     checked.errors()
+                )));
+            }
+            Ok(())
+        }
+        SecurityCommand::AccessControl { paths, json } => {
+            let root = normalize_workspace_root(&PathBuf::from("."));
+            let roots: Vec<PathBuf> = if paths.is_empty() {
+                vec![root.join("contracts")]
+            } else {
+                paths.iter().map(|path| resolve_path(&cwd_root(), path)).collect()
+            };
+            let checked = crate::access_control_audit::scan_paths(&roots).map_err(|error| {
+                ToolkitError::ExecutionError(format!(
+                    "access-control audit could not read source: {error}"
+                ))
+            })?;
+            if *json {
+                println!("{}", checked.to_json());
+            } else {
+                print!("{}", checked.render());
+            }
+            if !checked.passed() {
+                return Err(ToolkitError::ExecutionError(format!(
+                    "{} contract entrypoint(s) need authorization review",
+                    checked.findings.len()
                 )));
             }
             Ok(())

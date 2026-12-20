@@ -34,7 +34,7 @@ We aim to adhere to the following response timeline:
 
 ### In Scope
 - Core CLI tools and WASM compilation pipeline (`crates/stellar-toolkit`).
-- Soroban smart contracts (`contracts/htlc-contract`, `contracts/payment-channel-contract`, `contracts/amm-pool`).
+- Soroban smart contracts, including the governance and reentrancy-guard crates.
 - Cryptographic verification engines (`crates/atomic-swap`, `crates/stellar-did`).
 
 ### Out of Scope
@@ -48,4 +48,5 @@ We aim to adhere to the following response timeline:
 
 - **Secret Keys**: Never hardcode secret keys or private seeds in source code or commits. Always supply secret keys via environment variables or encrypted key stores.
 - **WASM Sandboxing**: Ensure Soroban host functions validate transaction authorization trees (`env.authorize_as_current_contract`) before mutating state.
+- **External Contract Calls**: Use checks-effects-interactions and the shared `reentrancy-guard` for state-changing callback paths; review public entrypoints with `stellar-toolkit security access-control`.
 - **Preimage Safety**: Verify SHA-256 preimages against target hash locks before executing HTLC withdrawals.

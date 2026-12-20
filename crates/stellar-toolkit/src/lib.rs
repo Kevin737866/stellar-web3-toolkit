@@ -2,6 +2,7 @@
 //!
 //! Provides CLI utilities, build management, and account abstraction session key primitives.
 
+pub mod access_control_audit;
 pub mod anomaly;
 pub mod api_reference_gen;
 pub mod atomic_output;
