@@ -7,8 +7,9 @@
 //! follow the same layout.
 
 use crate::error::{Result, ToolkitError};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Files that every scaffolded project must contain.
 pub const REQUIRED_FILES: [&str; 3] = ["Cargo.toml", "src/lib.rs", "README.md"];
@@ -120,6 +121,81 @@ pub struct GeneratedFile {
     pub contents: String,
 }
 
+/// Metadata and contents for a single file in a [`TemplatePreview`] (issue #316).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatePreviewFile {
+    /// Relative path within the generated project.
+    pub path: String,
+    /// Size of `contents` in UTF-8 bytes.
+    pub bytes: usize,
+    /// Number of lines in `contents`.
+    pub lines: usize,
+    /// Full rendered file contents.
+    pub contents: String,
+}
+
+/// Read-only preview of a rendered template without touching the filesystem (issue #316).
+///
+/// Produced by [`Scaffolder::preview`]. Always validates the template name and
+/// any optional file filter explicitly before rendering, and reports lint status
+/// for the full rendered template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatePreview {
+    /// Validated kebab-case crate name.
+    pub name: String,
+    /// Number of files included in `files` (after any `--file` filter).
+    pub file_count: usize,
+    /// Total UTF-8 bytes across all files included in `files`.
+    pub total_bytes: usize,
+    /// `true` when the full rendered template has zero lint errors.
+    pub lint_passed: bool,
+    /// Number of error-level lint findings across the full rendered template.
+    pub lint_errors: usize,
+    /// Number of warning-level lint findings across the full rendered template.
+    pub lint_warnings: usize,
+    /// Rendered files included in this preview, in deterministic order.
+    pub files: Vec<TemplatePreviewFile>,
+}
+
+impl TemplatePreview {
+    /// Render the preview as human-readable text.
+    ///
+    /// When `include_contents` is `false`, only the summary header and file
+    /// list (with line and byte counts) are emitted. When `true`, each file's
+    /// rendered contents are appended below a `--- <path> ---` header.
+    #[must_use]
+    pub fn render_text(&self, include_contents: bool) -> String {
+        let lint_status = if self.lint_passed { "pass" } else { "fail" };
+        let mut out = format!(
+            "template preview: {} ({} file(s), {} bytes, lint: {})\n",
+            self.name, self.file_count, self.total_bytes, lint_status
+        );
+        for file in &self.files {
+            let _ = writeln!(
+                out,
+                "  {} ({} lines, {} bytes)",
+                file.path, file.lines, file.bytes
+            );
+        }
+        if include_contents {
+            for file in &self.files {
+                let _ = writeln!(out, "\n--- {} ---", file.path);
+                out.push_str(&file.contents);
+                if !file.contents.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+
+    /// Serialize the preview as pretty-printed JSON.
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| ToolkitError::ExecutionError(format!("serialize template preview: {e}")))
+    }
+}
+
 /// Renders and writes Soroban contract projects from the built-in template.
 pub struct Scaffolder {
     options: ScaffoldOptions,
@@ -170,6 +246,67 @@ impl Scaffolder {
         let files = self.render();
         let report = lint_template(&files);
         (files, report)
+    }
+
+    /// Builds a read-only [`TemplatePreview`] without writing to disk (issue #316).
+    ///
+    /// Validates `options.name` via [`validate_template_name`] and, when
+    /// `file_filter` is `Some`, validates that the filter is a safe relative
+    /// path matching one of the rendered template files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolkitError::ExecutionError`] if the template name is invalid,
+    /// `file_filter` is empty or unsafe (absolute or contains `..`), or
+    /// `file_filter` does not match any rendered file.
+    pub fn preview(&self, file_filter: Option<&str>) -> Result<TemplatePreview> {
+        validate_template_name(&self.options.name)?;
+
+        let (rendered, report) = self.render_and_lint();
+
+        let selected: Vec<GeneratedFile> = match file_filter {
+            None => rendered,
+            Some(raw_filter) => {
+                validate_preview_file_filter(raw_filter)?;
+                let available: Vec<&str> = rendered.iter().map(|f| f.path.as_str()).collect();
+                let matched: Vec<GeneratedFile> = rendered
+                    .into_iter()
+                    .filter(|f| f.path == raw_filter)
+                    .collect();
+                if matched.is_empty() {
+                    return Err(ToolkitError::ExecutionError(format!(
+                        "template file '{raw_filter}' not found in preview (available: {})",
+                        available.join(", ")
+                    )));
+                }
+                matched
+            }
+        };
+
+        let files: Vec<TemplatePreviewFile> = selected
+            .into_iter()
+            .map(|f| {
+                let bytes = f.contents.len();
+                let lines = f.contents.lines().count();
+                TemplatePreviewFile {
+                    path: f.path,
+                    bytes,
+                    lines,
+                    contents: f.contents,
+                }
+            })
+            .collect();
+
+        let total_bytes = files.iter().map(|f| f.bytes).sum();
+        Ok(TemplatePreview {
+            name: self.options.name.clone(),
+            file_count: files.len(),
+            total_bytes,
+            lint_passed: report.passed(),
+            lint_errors: report.errors(),
+            lint_warnings: report.warnings(),
+            files,
+        })
     }
 
     /// Writes the rendered template below `root`, refusing to clobber files
@@ -245,6 +382,33 @@ stellar-toolkit scaffold lint --dir .
             description = sanitize(&self.options.description),
         )
     }
+}
+
+fn validate_preview_file_filter(filter: &str) -> Result<()> {
+    if filter.trim().is_empty() || filter.trim() != filter {
+        return Err(ToolkitError::ExecutionError(format!(
+            "invalid preview file filter '{filter}': must be a non-empty relative path without leading or trailing whitespace"
+        )));
+    }
+    if filter.contains('\\') || filter.contains('\0') {
+        return Err(ToolkitError::ExecutionError(format!(
+            "invalid preview file filter '{filter}': backslashes and null bytes are not allowed"
+        )));
+    }
+    let rel = Path::new(filter);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(ToolkitError::ExecutionError(format!(
+            "invalid preview file filter '{filter}': must be a safe relative path"
+        )));
+    }
+    Ok(())
 }
 
 /// Writes rendered files below `root`, creating parent directories as needed.
@@ -836,5 +1000,77 @@ mod tests {
         let err = write_files(dir.path(), &files, false).unwrap_err();
         assert!(err.to_string().contains("already exists"));
         assert!(!dir.path().join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn test_preview_renders_full_template_and_single_file_filter() {
+        let scaffolder = Scaffolder::new(
+            ScaffoldOptions::new("amm-pool")
+                .with_description("Previewable AMM pool")
+                .with_author("Alice <alice@example.com>"),
+        );
+
+        let full = scaffolder.preview(None).expect("full preview succeeds");
+        assert_eq!(full.name, "amm-pool");
+        assert_eq!(full.file_count, 5);
+        assert!(full.total_bytes > 0);
+        assert!(full.lint_passed);
+        assert_eq!(full.lint_errors, 0);
+
+        let text = full.render_text(true);
+        assert!(text.contains("template preview: amm-pool (5 file(s)"));
+        assert!(text.contains("--- Cargo.toml ---"));
+        assert!(text.contains("Previewable AMM pool"));
+
+        let list_only = full.render_text(false);
+        assert!(list_only.contains("Cargo.toml ("));
+        assert!(!list_only.contains("--- Cargo.toml ---"));
+
+        let single = scaffolder
+            .preview(Some("Cargo.toml"))
+            .expect("single-file preview succeeds");
+        assert_eq!(single.file_count, 1);
+        assert_eq!(single.files[0].path, "Cargo.toml");
+        assert!(single.files[0].contents.contains("Alice <alice@example.com>"));
+
+        let json = single.to_json().expect("preview serializes to JSON");
+        let parsed: TemplatePreview = serde_json::from_str(&json).expect("valid preview JSON");
+        assert_eq!(parsed, single);
+    }
+
+    #[test]
+    fn test_preview_without_tests_omits_test_module() {
+        let scaffolder = Scaffolder::new(ScaffoldOptions::new("amm-pool").with_tests(false));
+        let preview = scaffolder.preview(None).expect("preview without tests");
+        assert_eq!(preview.file_count, 4);
+        assert!(preview.lint_passed);
+        assert_eq!(preview.lint_warnings, 1);
+
+        let err = scaffolder
+            .preview(Some("src/test.rs"))
+            .expect_err("src/test.rs is not rendered when include_tests=false");
+        assert!(err.to_string().contains("not found in preview"));
+    }
+
+    #[test]
+    fn test_preview_rejects_invalid_name_and_unsafe_or_unknown_file_filters() {
+        let bad_name = Scaffolder::new(ScaffoldOptions::new("../evil"));
+        assert!(bad_name
+            .preview(None)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid template name"));
+
+        let scaffolder = Scaffolder::new(ScaffoldOptions::new("amm-pool"));
+        for bad_filter in ["", "   ", " Cargo.toml", "../Cargo.toml", "/etc/passwd", r"src\lib.rs"] {
+            let err = scaffolder.preview(Some(bad_filter)).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid preview file filter"),
+                "unexpected error for '{bad_filter}': {err}"
+            );
+        }
+
+        let missing = scaffolder.preview(Some("src/missing.rs")).unwrap_err();
+        assert!(missing.to_string().contains("available:"));
     }
 }

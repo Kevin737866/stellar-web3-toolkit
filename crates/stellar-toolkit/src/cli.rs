@@ -167,6 +167,29 @@ pub enum ScaffoldCommand {
         #[arg(long, default_value = ".")]
         dir: PathBuf,
     },
+    /// Preview the rendered contract template without writing any files to disk
+    Preview {
+        /// Crate name in kebab-case (e.g. amm-pool)
+        name: String,
+        /// `description` field of the generated Cargo.toml
+        #[arg(long)]
+        description: Option<String>,
+        /// `authors` field of the generated Cargo.toml
+        #[arg(long)]
+        author: Option<String>,
+        /// Skip the generated test module
+        #[arg(long, default_value_t = false)]
+        no_tests: bool,
+        /// Preview only a single relative template file (e.g. Cargo.toml or src/lib.rs)
+        #[arg(long)]
+        file: Option<String>,
+        /// Print only the file list with line and byte counts (omit file contents)
+        #[arg(long, default_value_t = false)]
+        list_only: bool,
+        /// Print the preview as machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1449,6 +1472,31 @@ fn run_scaffold(cmd: &ScaffoldCommand) -> Result<()> {
                     "template lint failed with {} error(s)",
                     report.errors()
                 )));
+            }
+            Ok(())
+        }
+        ScaffoldCommand::Preview {
+            name,
+            description,
+            author,
+            no_tests,
+            file,
+            list_only,
+            json,
+        } => {
+            let mut options = ScaffoldOptions::new(name.clone()).with_tests(!no_tests);
+            if let Some(description) = description {
+                options = options.with_description(description.clone());
+            }
+            if let Some(author) = author {
+                options = options.with_author(author.clone());
+            }
+            let scaffolder = Scaffolder::new(options);
+            let preview = scaffolder.preview(file.as_deref())?;
+            if *json {
+                println!("{}", preview.to_json()?);
+            } else {
+                print!("{}", preview.render_text(!*list_only));
             }
             Ok(())
         }

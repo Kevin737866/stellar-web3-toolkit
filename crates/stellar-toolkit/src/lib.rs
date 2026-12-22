@@ -102,11 +102,15 @@ pub use oracle_resilience::{assess_quorum_liveness, LivenessError, QuorumLivenes
 pub use p2p_qr_payment::{P2PQRPaymentFlow, PaymentStatus, QRPaymentRequest};
 pub use presigned_deploy::{
     submit_presigned_deployment, PresignedDeployError, PresignedDeployReceipt,
-    PresignedDeployRequest, RpcHttpResponse, RpcTransport, SubmissionStatus, TransportError,
-    UreqRpcTransport, WasmArtifactCheck, DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT_SECS,
-    MAX_ALLOWED_RETRIES, MAX_ENVELOPE_XDR_BYTES, MAX_TIMEOUT_SECS,
+    PresignedDeployRequest, RpcHttpResponse, RpcSubmissionDiagnostics, RpcTransport,
+    SubmissionStatus, TransportError, UreqRpcTransport, WasmArtifactCheck, DEFAULT_MAX_RETRIES,
+    DEFAULT_TIMEOUT_SECS, MAX_ALLOWED_RETRIES, MAX_DIAGNOSTIC_BODY_BYTES, MAX_ENVELOPE_XDR_BYTES,
+    MAX_TIMEOUT_SECS,
 };
-pub use scaffolder::{LintFinding, LintReport, LintSeverity, ScaffoldOptions, Scaffolder};
+pub use scaffolder::{
+    validate_template_name, LintFinding, LintReport, LintSeverity, ScaffoldOptions, Scaffolder,
+    TemplatePreview, TemplatePreviewFile,
+};
 pub use session_keys::{
     format_active_session_summaries, format_unix_timestamp_utc, AccountAbstractionManager,
     Guardian, RecoveryRequest, RecoveryVeto, SessionError, SessionKey, SessionKeySummary,
