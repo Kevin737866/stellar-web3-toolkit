@@ -1,4 +1,4 @@
-# Close All Issues Resolution
+# Close All Issues Resolution and closed
 
 This document describes the plan to close all 150 open issues in the `sandrawillow001-afk/stellar-web3-toolkit` repository through a single PR.
 
