@@ -134,6 +134,45 @@ pub enum DeployCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Validate a deployment spec offline and report all issues
+    ///
+    /// Exits non-zero when any error-severity finding is present. Warnings are
+    /// printed but do not affect the exit code.
+    ValidateOffline {
+        /// Path to the deployment spec TOML file
+        spec: PathBuf,
+        /// Directory to resolve relative `wasm_path` values from
+        /// (defaults to the workspace root)
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Print the report as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Do not exit non-zero on warnings
+        #[arg(long, default_value_t = false)]
+        warn_only: bool,
+    },
+    /// Render a side-effect-free dry-run deployment plan without submitting transactions (#311)
+    DryRun {
+        /// Path to the deployment spec TOML file
+        spec: PathBuf,
+        /// Directory to resolve relative `wasm_path` values from
+        /// (defaults to the workspace root)
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Optional directory containing environment configs (`dev.toml`/`test.toml`/`prod.toml`)
+        #[arg(long)]
+        env_dir: Option<PathBuf>,
+        /// Print the dry-run plan as JSON instead of human-readable text
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Atomically write the JSON dry-run plan to a file on success
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Fail if any validation warning is present
+        #[arg(long, default_value_t = false)]
+        strict_warnings: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -614,33 +653,6 @@ pub enum WalletCommand {
     },
 }
 
-/// Offline deployment configuration commands (issue #327).
-///
-/// These commands validate a `deploy/<spec>.toml` file without touching the
-/// network. The spec format is documented in
-/// [`crate::deploy_config::DeploymentSpec`].
-#[derive(Subcommand, Debug)]
-pub enum DeployCommand {
-    /// Validate a deployment spec offline and report all issues
-    ///
-    /// Exits non-zero when any error-severity finding is present. Warnings are
-    /// printed but do not affect the exit code.
-    ValidateOffline {
-        /// Path to the deployment spec TOML file
-        spec: PathBuf,
-        /// Directory to resolve relative `wasm_path` values from
-        /// (defaults to the workspace root)
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        /// Print the report as JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        /// Do not exit non-zero on warnings
-        #[arg(long, default_value_t = false)]
-        warn_only: bool,
-    },
-}
-
 /// Redacting `Debug` (issue #115).
 ///
 /// `main` logs the parsed command at info level, so a derived `Debug` here
@@ -865,6 +877,78 @@ fn run_deploy(cmd: &DeployCommand) -> Result<()> {
                 }
                 if let Some(path) = receipt_out {
                     println!("  receipt: {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        DeployCommand::ValidateOffline {
+            spec,
+            workspace,
+            json,
+            warn_only,
+        } => {
+            use crate::deploy_config::{DeploymentSpec, DeploymentValidator};
+
+            let spec_path = resolve_path(&cwd_root(), spec);
+            let parsed = DeploymentSpec::load(&spec_path)?;
+            if let Some(stem) = spec_path.file_stem().and_then(|s| s.to_str()) {
+                if stem != parsed.name() {
+                    return Err(ToolkitError::ExecutionError(format!(
+                        "deployment spec `{}` declares name `{}`, which does not match filename stem `{stem}`",
+                        spec_path.display(),
+                        parsed.name()
+                    )));
+                }
+            }
+
+            let root = normalize_workspace_root(workspace);
+            let report = DeploymentValidator::new(&root).validate(&parsed);
+            if *json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.render(parsed.name()));
+            }
+            if !report.passed() {
+                return Err(ToolkitError::ExecutionError(format!(
+                    "deployment spec `{}` failed validation with {} error(s)",
+                    parsed.name(),
+                    report.errors()
+                )));
+            }
+            if !*warn_only && report.warnings() > 0 {
+                // Warnings are informational unless a stricter mode is requested.
+            }
+            Ok(())
+        }
+        DeployCommand::DryRun {
+            spec,
+            workspace,
+            env_dir,
+            json,
+            out,
+            strict_warnings,
+        } => {
+            use crate::deploy_dry_run::{dry_run_from_file, DryRunOptions};
+
+            let spec_path = resolve_path(&cwd_root(), spec);
+            let root = normalize_workspace_root(workspace);
+            let mut options = DryRunOptions::new(root).with_allow_warnings(!*strict_warnings);
+            if let Some(dir) = env_dir {
+                options = options.with_env_config_dir(resolve_path(&cwd_root(), dir));
+            }
+
+            let output = dry_run_from_file(&spec_path, &options)?;
+            if let Some(out_path) = out {
+                let resolved_out = resolve_path(&cwd_root(), out_path);
+                output.write_json(&resolved_out)?;
+            }
+
+            if *json {
+                println!("{}", output.to_json()?);
+            } else {
+                print!("{}", output.render());
+                if let Some(out_path) = out {
+                    println!("  output: {}", resolve_path(&cwd_root(), out_path).display());
                 }
             }
             Ok(())
