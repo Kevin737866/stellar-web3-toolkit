@@ -28,8 +28,12 @@
 //! # Compatibility
 //!
 //! Only the standard Soroban RPC `sendTransaction` response fields (`status`,
-//! `hash`, `latestLedger`, `latestLedgerCloseTime`, `errorResultXdr`) are
-//! inspected; unknown fields added by newer RPC releases are ignored.
+//! `hash`, `latestLedger`, `latestLedgerCloseTime`, `errorResultXdr`,
+//! `diagnosticEventsXdr`) are inspected; unknown fields added by newer RPC
+//! releases are ignored. Failed RPC submissions preserve structured diagnostic
+//! details in [`RpcSubmissionDiagnostics`] (issue #325), accessible via
+//! [`PresignedDeployError::diagnostics`], without altering existing success
+//! receipts or breaking callers that inspect the original error variants.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,6 +51,74 @@ pub const MAX_ALLOWED_RETRIES: u32 = 10;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Upper bound on per-attempt HTTP timeout in seconds.
 pub const MAX_TIMEOUT_SECS: u64 = 300;
+/// Maximum byte length of a raw RPC response body preserved in [`RpcSubmissionDiagnostics`].
+pub const MAX_DIAGNOSTIC_BODY_BYTES: usize = 4096;
+
+/// Structured diagnostic details preserved from a failed Soroban RPC submission (issue #325).
+///
+/// Captures all available RPC-level and HTTP-level troubleshooting context
+/// (`errorResultXdr`, `diagnosticEventsXdr`, `latestLedger`, `latestLedgerCloseTime`,
+/// JSON-RPC error code/data, HTTP status, attempt count, and a bounded raw response
+/// excerpt) so callers and operators can diagnose failed deployments without
+/// re-submitting transactions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcSubmissionDiagnostics {
+    /// Transaction hash returned by RPC, if available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    /// Raw `status` string returned by `sendTransaction` (e.g. `"ERROR"` or `"TRY_AGAIN_LATER"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Base64-encoded `TransactionResult` XDR from `result.errorResultXdr`, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_result_xdr: Option<String>,
+    /// Base64-encoded Soroban diagnostic events from `result.diagnosticEventsXdr`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostic_events_xdr: Vec<String>,
+    /// Latest ledger reported by the RPC node at failure time (`result.latestLedger`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_ledger: Option<u64>,
+    /// Latest ledger close time reported by the RPC node (`result.latestLedgerCloseTime`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_ledger_close_time: Option<String>,
+    /// JSON-RPC error code when the server returned a JSON-RPC `error` object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpc_error_code: Option<i64>,
+    /// Serialized JSON-RPC `error.data` payload when provided by the RPC server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpc_error_data: Option<String>,
+    /// HTTP status code when the failure occurred at the HTTP layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Number of submission attempts performed before failing.
+    pub attempts: u32,
+    /// Bounded raw response body excerpt preserved for troubleshooting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_response: Option<String>,
+}
+
+impl RpcSubmissionDiagnostics {
+    /// Returns `true` if any RPC or HTTP diagnostic field was captured.
+    #[must_use]
+    pub fn has_details(&self) -> bool {
+        self.tx_hash.is_some()
+            || self.status.is_some()
+            || self.error_result_xdr.is_some()
+            || !self.diagnostic_events_xdr.is_empty()
+            || self.latest_ledger.is_some()
+            || self.latest_ledger_close_time.is_some()
+            || self.rpc_error_code.is_some()
+            || self.rpc_error_data.is_some()
+            || self.http_status.is_some()
+            || self.raw_response.is_some()
+    }
+
+    /// Serialize the diagnostics as pretty-printed JSON for logging or tooling.
+    pub fn to_json(&self) -> std::result::Result<String, PresignedDeployError> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| PresignedDeployError::InvalidRpcResponse(e.to_string()))
+    }
+}
 
 /// Errors returned when validating or submitting a pre-signed deployment transaction.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -77,16 +149,26 @@ pub enum PresignedDeployError {
         status: Option<u16>,
         message: String,
         retryable: bool,
+        diagnostics: RpcSubmissionDiagnostics,
     },
-    #[error("Soroban RPC error {code}: {message}")]
-    Rpc { code: i64, message: String },
+    #[error("Soroban RPC error {code}: {message}{}", format_optional_data(.data.as_deref()))]
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<String>,
+        diagnostics: RpcSubmissionDiagnostics,
+    },
     #[error("invalid Soroban RPC response: {0}")]
     InvalidRpcResponse(String),
     #[error("deployment transaction rejected by RPC (hash={hash:?}): {message}")]
     TransactionRejected {
         hash: Option<String>,
         error_result_xdr: Option<String>,
+        diagnostic_events_xdr: Vec<String>,
+        latest_ledger: Option<u64>,
+        latest_ledger_close_time: Option<String>,
         message: String,
+        diagnostics: RpcSubmissionDiagnostics,
     },
     #[error(
         "submission remained retryable (`{last_status}`) after {attempts} attempt(s) (hash={hash:?})"
@@ -95,9 +177,32 @@ pub enum PresignedDeployError {
         attempts: u32,
         last_status: String,
         hash: Option<String>,
+        diagnostics: RpcSubmissionDiagnostics,
     },
     #[error("failed to write deployment receipt `{path}`: {reason}")]
     ReceiptWriteFailed { path: String, reason: String },
+}
+
+impl PresignedDeployError {
+    /// Returns the preserved [`RpcSubmissionDiagnostics`] when this error came
+    /// from a failed RPC or network submission attempt.
+    #[must_use]
+    pub fn diagnostics(&self) -> Option<&RpcSubmissionDiagnostics> {
+        match self {
+            Self::Network { diagnostics, .. }
+            | Self::Rpc { diagnostics, .. }
+            | Self::TransactionRejected { diagnostics, .. }
+            | Self::RetryableSubmissionExhausted { diagnostics, .. } => Some(diagnostics),
+            _ => None,
+        }
+    }
+}
+
+fn format_optional_data(data: Option<&str>) -> String {
+    match data {
+        Some(d) if !d.is_empty() => format!(" (data={d})"),
+        _ => String::new(),
+    }
 }
 
 /// Optional build-reproducibility check for the `.wasm` artifact being deployed.
@@ -311,6 +416,7 @@ pub fn submit_presigned_deployment(
     let total_attempts = validated.max_retries + 1;
     let mut last_retryable_status: Option<String> = None;
     let mut last_hash: Option<String> = None;
+    let mut last_retryable_diagnostics: Option<RpcSubmissionDiagnostics> = None;
 
     for attempt in 1..=total_attempts {
         let response =
@@ -325,6 +431,10 @@ pub fn submit_presigned_deployment(
                         status: None,
                         message: err.message,
                         retryable: err.retryable,
+                        diagnostics: RpcSubmissionDiagnostics {
+                            attempts: attempt,
+                            ..RpcSubmissionDiagnostics::default()
+                        },
                     });
                 }
             };
@@ -338,6 +448,12 @@ pub fn submit_presigned_deployment(
                 status: Some(response.status),
                 message: summarize_body(&response.body),
                 retryable: true,
+                diagnostics: RpcSubmissionDiagnostics {
+                    http_status: Some(response.status),
+                    attempts: attempt,
+                    raw_response: preserve_raw_response(&response.body),
+                    ..RpcSubmissionDiagnostics::default()
+                },
             });
         }
 
@@ -347,10 +463,16 @@ pub fn submit_presigned_deployment(
                 status: Some(response.status),
                 message: summarize_body(&response.body),
                 retryable: false,
+                diagnostics: RpcSubmissionDiagnostics {
+                    http_status: Some(response.status),
+                    attempts: attempt,
+                    raw_response: preserve_raw_response(&response.body),
+                    ..RpcSubmissionDiagnostics::default()
+                },
             });
         }
 
-        match parse_send_transaction_response(&response.body)? {
+        match parse_send_transaction_response(&response.body, response.status, attempt)? {
             ParsedRpcOutcome::Accepted {
                 status,
                 tx_hash,
@@ -372,17 +494,32 @@ pub fn submit_presigned_deployment(
                 }
                 return Ok(receipt);
             }
-            ParsedRpcOutcome::TryAgainLater { hash } => {
+            ParsedRpcOutcome::TryAgainLater { hash, diagnostics } => {
                 last_retryable_status = Some("TRY_AGAIN_LATER".to_string());
                 last_hash = hash;
+                last_retryable_diagnostics = Some(diagnostics);
             }
         }
+    }
+
+    let mut diagnostics = last_retryable_diagnostics.unwrap_or_default();
+    diagnostics.attempts = total_attempts;
+    if diagnostics.status.is_none() {
+        diagnostics.status = Some(
+            last_retryable_status
+                .clone()
+                .unwrap_or_else(|| "TRY_AGAIN_LATER".to_string()),
+        );
+    }
+    if diagnostics.tx_hash.is_none() {
+        diagnostics.tx_hash.clone_from(&last_hash);
     }
 
     Err(PresignedDeployError::RetryableSubmissionExhausted {
         attempts: total_attempts,
         last_status: last_retryable_status.unwrap_or_else(|| "TRY_AGAIN_LATER".to_string()),
         hash: last_hash,
+        diagnostics,
     })
 }
 
@@ -395,6 +532,7 @@ enum ParsedRpcOutcome {
     },
     TryAgainLater {
         hash: Option<String>,
+        diagnostics: RpcSubmissionDiagnostics,
     },
 }
 
@@ -514,9 +652,13 @@ fn is_valid_base64(input: &str) -> bool {
 
 fn parse_send_transaction_response(
     body: &str,
+    http_status: u16,
+    attempts: u32,
 ) -> std::result::Result<ParsedRpcOutcome, PresignedDeployError> {
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| PresignedDeployError::InvalidRpcResponse(format!("invalid JSON: {e}")))?;
+
+    let raw_response = preserve_raw_response(body);
 
     if let Some(error) = value.get("error") {
         let code = error
@@ -528,7 +670,29 @@ fn parse_send_transaction_response(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown JSON-RPC error")
             .to_string();
-        return Err(PresignedDeployError::Rpc { code, message });
+        let data = error.get("data").and_then(|v| {
+            if v.is_null() {
+                None
+            } else if let Some(s) = v.as_str() {
+                Some(s.to_string())
+            } else {
+                serde_json::to_string(v).ok()
+            }
+        });
+        let diagnostics = RpcSubmissionDiagnostics {
+            rpc_error_code: Some(code),
+            rpc_error_data: data.clone(),
+            http_status: Some(http_status),
+            attempts,
+            raw_response,
+            ..RpcSubmissionDiagnostics::default()
+        };
+        return Err(PresignedDeployError::Rpc {
+            code,
+            message,
+            data,
+            diagnostics,
+        });
     }
 
     let result = value.get("result").ok_or_else(|| {
@@ -559,6 +723,8 @@ fn parse_send_transaction_response(
             .or_else(|| v.as_u64().map(|n| n.to_string()))
     });
 
+    let diagnostic_events_xdr = parse_diagnostic_events_xdr(result)?;
+
     match status {
         "PENDING" => {
             let tx_hash = hash.ok_or_else(|| {
@@ -586,26 +752,110 @@ fn parse_send_transaction_response(
                 latest_ledger_close_time,
             })
         }
-        "TRY_AGAIN_LATER" => Ok(ParsedRpcOutcome::TryAgainLater { hash }),
+        "TRY_AGAIN_LATER" => {
+            let diagnostics = RpcSubmissionDiagnostics {
+                tx_hash: hash.clone(),
+                status: Some("TRY_AGAIN_LATER".to_string()),
+                diagnostic_events_xdr,
+                latest_ledger,
+                latest_ledger_close_time,
+                http_status: Some(http_status),
+                attempts,
+                raw_response,
+                ..RpcSubmissionDiagnostics::default()
+            };
+            Ok(ParsedRpcOutcome::TryAgainLater { hash, diagnostics })
+        }
         "ERROR" => {
             let error_result_xdr = result
                 .get("errorResultXdr")
                 .and_then(serde_json::Value::as_str)
                 .map(ToOwned::to_owned);
-            let message = match &error_result_xdr {
-                Some(xdr) => format!("RPC returned status ERROR (errorResultXdr={xdr})"),
-                None => "RPC returned status ERROR".to_string(),
+            let mut details = Vec::new();
+            if let Some(xdr) = &error_result_xdr {
+                details.push(format!("errorResultXdr={xdr}"));
+            }
+            if !diagnostic_events_xdr.is_empty() {
+                details.push(format!(
+                    "diagnosticEvents={}",
+                    diagnostic_events_xdr.len()
+                ));
+            }
+            if let Some(ledger) = latest_ledger {
+                details.push(format!("latestLedger={ledger}"));
+            }
+            let message = if details.is_empty() {
+                "RPC returned status ERROR".to_string()
+            } else {
+                format!("RPC returned status ERROR ({})", details.join(", "))
+            };
+            let diagnostics = RpcSubmissionDiagnostics {
+                tx_hash: hash.clone(),
+                status: Some("ERROR".to_string()),
+                error_result_xdr: error_result_xdr.clone(),
+                diagnostic_events_xdr: diagnostic_events_xdr.clone(),
+                latest_ledger,
+                latest_ledger_close_time: latest_ledger_close_time.clone(),
+                http_status: Some(http_status),
+                attempts,
+                raw_response,
+                ..RpcSubmissionDiagnostics::default()
             };
             Err(PresignedDeployError::TransactionRejected {
                 hash,
                 error_result_xdr,
+                diagnostic_events_xdr,
+                latest_ledger,
+                latest_ledger_close_time,
                 message,
+                diagnostics,
             })
         }
         other => Err(PresignedDeployError::InvalidRpcResponse(format!(
             "unrecognized `sendTransaction` status `{other}`"
         ))),
     }
+}
+
+fn parse_diagnostic_events_xdr(
+    result: &serde_json::Value,
+) -> std::result::Result<Vec<String>, PresignedDeployError> {
+    let Some(raw) = result.get("diagnosticEventsXdr") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw.as_array().ok_or_else(|| {
+        PresignedDeployError::InvalidRpcResponse(
+            "`result.diagnosticEventsXdr` must be an array of strings".to_string(),
+        )
+    })?;
+    let mut events = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let event = item.as_str().ok_or_else(|| {
+            PresignedDeployError::InvalidRpcResponse(format!(
+                "`result.diagnosticEventsXdr[{idx}]` must be a string"
+            ))
+        })?;
+        events.push(event.to_string());
+    }
+    Ok(events)
+}
+
+fn preserve_raw_response(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= MAX_DIAGNOSTIC_BODY_BYTES {
+        return Some(trimmed.to_string());
+    }
+    let mut end = MAX_DIAGNOSTIC_BODY_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}...", &trimmed[..end]))
 }
 
 fn summarize_body(body: &str) -> String {
@@ -875,5 +1125,125 @@ mod tests {
             !receipt_path.exists(),
             "receipt must not be written when validation fails"
         );
+    }
+
+    #[test]
+    fn preserves_full_diagnostics_from_rejected_rpc_submission() {
+        let body = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "status": "ERROR",
+                "hash": "failedtx123",
+                "latestLedger": 98765,
+                "latestLedgerCloseTime": "1700000999",
+                "errorResultXdr": "AAAAAAAAAGT/////AAAAAQAAAAAAAAAB////+wAAAAA=",
+                "diagnosticEventsXdr": ["DIAG_EVENT_1==", "DIAG_EVENT_2=="]
+            }
+        }"#;
+        let transport = MockTransport::new(vec![Ok(ok_response(body))]);
+        let req = PresignedDeployRequest::new("https://rpc.example.com", "AAAA");
+
+        let err = submit_presigned_deployment(&req, &transport).unwrap_err();
+        match &err {
+            PresignedDeployError::TransactionRejected {
+                hash,
+                error_result_xdr,
+                diagnostic_events_xdr,
+                latest_ledger,
+                latest_ledger_close_time,
+                diagnostics,
+                ..
+            } => {
+                assert_eq!(hash.as_deref(), Some("failedtx123"));
+                assert_eq!(
+                    error_result_xdr.as_deref(),
+                    Some("AAAAAAAAAGT/////AAAAAQAAAAAAAAAB////+wAAAAA=")
+                );
+                assert_eq!(
+                    diagnostic_events_xdr,
+                    &vec!["DIAG_EVENT_1==".to_string(), "DIAG_EVENT_2==".to_string()]
+                );
+                assert_eq!(*latest_ledger, Some(98765));
+                assert_eq!(latest_ledger_close_time.as_deref(), Some("1700000999"));
+                assert_eq!(diagnostics.attempts, 1);
+                assert_eq!(diagnostics.http_status, Some(200));
+                assert!(diagnostics.has_details());
+                assert!(diagnostics
+                    .raw_response
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("DIAG_EVENT_1=="));
+            }
+            other => panic!("expected TransactionRejected, got {other:?}"),
+        }
+
+        let diag = err.diagnostics().expect("diagnostics must be attached");
+        assert_eq!(diag.tx_hash.as_deref(), Some("failedtx123"));
+        assert_eq!(diag.diagnostic_events_xdr.len(), 2);
+        let serialized = diag.to_json().expect("diagnostics serialize to JSON");
+        assert!(serialized.contains("DIAG_EVENT_2=="));
+    }
+
+    #[test]
+    fn preserves_json_rpc_error_data_and_retryable_exhaustion_diagnostics() {
+        let rpc_body = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32001,
+                "message": "simulation failed",
+                "data": {"reason": "host_error", "code": 42}
+            }
+        }"#;
+        let t_rpc = MockTransport::new(vec![Ok(ok_response(rpc_body))]);
+        let req = PresignedDeployRequest::new("https://rpc.example.com", "AAAA");
+
+        let rpc_err = submit_presigned_deployment(&req, &t_rpc).unwrap_err();
+        assert!(rpc_err.to_string().contains("host_error"));
+        let rpc_diag = rpc_err.diagnostics().expect("rpc diagnostics");
+        assert_eq!(rpc_diag.rpc_error_code, Some(-32001));
+        assert!(rpc_diag
+            .rpc_error_data
+            .as_deref()
+            .unwrap_or("")
+            .contains("host_error"));
+
+        let retry_body = r#"{"jsonrpc":"2.0","id":1,"result":{"status":"TRY_AGAIN_LATER","hash":"busy1","latestLedger":500,"latestLedgerCloseTime":"1700000500"}}"#;
+        let t_retry = MockTransport::new(vec![
+            Ok(ok_response(retry_body)),
+            Ok(ok_response(retry_body)),
+        ]);
+        let mut retry_req = PresignedDeployRequest::new("https://rpc.example.com", "AAAA");
+        retry_req.max_retries = 1;
+
+        let retry_err = submit_presigned_deployment(&retry_req, &t_retry).unwrap_err();
+        let retry_diag = retry_err.diagnostics().expect("retry diagnostics");
+        assert_eq!(retry_diag.attempts, 2);
+        assert_eq!(retry_diag.status.as_deref(), Some("TRY_AGAIN_LATER"));
+        assert_eq!(retry_diag.latest_ledger, Some(500));
+        assert_eq!(retry_diag.tx_hash.as_deref(), Some("busy1"));
+    }
+
+    #[test]
+    fn rejects_malformed_diagnostic_events_xdr_and_bounds_raw_response() {
+        let bad_events = r#"{"jsonrpc":"2.0","id":1,"result":{"status":"ERROR","hash":"tx1","diagnosticEventsXdr":[123]}}"#;
+        let t_bad = MockTransport::new(vec![Ok(ok_response(bad_events))]);
+        let req = PresignedDeployRequest::new("https://rpc.example.com", "AAAA");
+        let err = submit_presigned_deployment(&req, &t_bad).unwrap_err();
+        assert!(matches!(err, PresignedDeployError::InvalidRpcResponse(_)));
+
+        let oversized_body = "x".repeat(MAX_DIAGNOSTIC_BODY_BYTES + 500);
+        let t_big = MockTransport::new(vec![Ok(RpcHttpResponse {
+            status: 400,
+            body: oversized_body,
+        })]);
+        let big_err = submit_presigned_deployment(&req, &t_big).unwrap_err();
+        let raw = big_err
+            .diagnostics()
+            .and_then(|d| d.raw_response.as_deref())
+            .expect("raw response preserved");
+        assert!(raw.ends_with("..."));
+        assert_eq!(raw.len(), MAX_DIAGNOSTIC_BODY_BYTES + 3);
     }
 }

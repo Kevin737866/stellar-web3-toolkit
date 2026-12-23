@@ -1,0 +1,19 @@
+[package]
+name = "reentrancy-guard"
+version.workspace = true
+edition.workspace = true
+publish = false
+rust-version = "1.74.0"
+
+[lib]
+crate-type = ["rlib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+
+[lints]
+workspace = true

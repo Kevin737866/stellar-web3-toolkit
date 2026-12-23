@@ -72,6 +72,9 @@ stellar-toolkit env list
 # Fail the build when a secret key, recovery phrase or .env was committed
 stellar-toolkit security secrets
 
+# Flag contract entrypoints that need authorization review
+stellar-toolkit security access-control --path contracts
+
 # Sample randomised inputs looking for a counterexample to an invariant
 stellar-toolkit verify invariants --iterations 512
 ```
@@ -163,6 +166,9 @@ See [GitHub Issues](https://github.com/Kevin737866/stellar-web3-toolkit/issues) 
 ## Documentation & Resources
 
 - [Security Policy](SECURITY.md) - Vulnerability reporting and security SLA
+- [Quadratic-Conviction Governance](docs/GOVERNANCE_VOTING.md) - Token-backed proposals, quorum, threshold and timelock execution
+- [Access-Control Audit](docs/ACCESS_CONTROL_AUDIT.md) - Static entrypoint review tool and audit workflow
+- [Reentrancy Guard](docs/REENTRANCY_GUARD.md) - Shared Soroban guard usage and limitations
 - [Contributor Onboarding Guide](docs/CONTRIBUTING_ONBOARDING.md) - Setup guide, workflow, and testing
 - [Protocol Terms Glossary](docs/GLOSSARY.md) - Reference for Stellar & Soroban terminology
 - [Mobile Wallet Dapp Example](examples/mobile-wallet-dapp/README.md) - Phone-sized dapp: wallet connect, contract calls, SEP-7 handoff and phrase recovery (Issue #128)

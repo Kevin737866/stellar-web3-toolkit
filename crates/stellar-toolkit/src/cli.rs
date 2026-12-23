@@ -134,6 +134,45 @@ pub enum DeployCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Validate a deployment spec offline and report all issues
+    ///
+    /// Exits non-zero when any error-severity finding is present. Warnings are
+    /// printed but do not affect the exit code.
+    ValidateOffline {
+        /// Path to the deployment spec TOML file
+        spec: PathBuf,
+        /// Directory to resolve relative `wasm_path` values from
+        /// (defaults to the workspace root)
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Print the report as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Do not exit non-zero on warnings
+        #[arg(long, default_value_t = false)]
+        warn_only: bool,
+    },
+    /// Render a side-effect-free dry-run deployment plan without submitting transactions (#311)
+    DryRun {
+        /// Path to the deployment spec TOML file
+        spec: PathBuf,
+        /// Directory to resolve relative `wasm_path` values from
+        /// (defaults to the workspace root)
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        /// Optional directory containing environment configs (`dev.toml`/`test.toml`/`prod.toml`)
+        #[arg(long)]
+        env_dir: Option<PathBuf>,
+        /// Print the dry-run plan as JSON instead of human-readable text
+        #[arg(long, default_value_t = false)]
+        json: bool,
+        /// Atomically write the JSON dry-run plan to a file on success
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Fail if any validation warning is present
+        #[arg(long, default_value_t = false)]
+        strict_warnings: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -166,6 +205,29 @@ pub enum ScaffoldCommand {
         /// Project directory to lint
         #[arg(long, default_value = ".")]
         dir: PathBuf,
+    },
+    /// Preview the rendered contract template without writing any files to disk
+    Preview {
+        /// Crate name in kebab-case (e.g. amm-pool)
+        name: String,
+        /// `description` field of the generated Cargo.toml
+        #[arg(long)]
+        description: Option<String>,
+        /// `authors` field of the generated Cargo.toml
+        #[arg(long)]
+        author: Option<String>,
+        /// Skip the generated test module
+        #[arg(long, default_value_t = false)]
+        no_tests: bool,
+        /// Preview only a single relative template file (e.g. Cargo.toml or src/lib.rs)
+        #[arg(long)]
+        file: Option<String>,
+        /// Print only the file list with line and byte counts (omit file contents)
+        #[arg(long, default_value_t = false)]
+        list_only: bool,
+        /// Print the preview as machine-readable JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -483,6 +545,15 @@ pub enum SecurityCommand {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
+    /// Flag contract entrypoints without a visible authorization check (issue #114)
+    AccessControl {
+        /// Rust source roots; defaults to `contracts` in the workspace
+        #[arg(long = "path")]
+        paths: Vec<PathBuf>,
+        /// Print the report as JSON
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -611,33 +682,6 @@ pub enum WalletCommand {
         secret: String,
         /// Message / transaction envelope as hex
         message: String,
-    },
-}
-
-/// Offline deployment configuration commands (issue #327).
-///
-/// These commands validate a `deploy/<spec>.toml` file without touching the
-/// network. The spec format is documented in
-/// [`crate::deploy_config::DeploymentSpec`].
-#[derive(Subcommand, Debug)]
-pub enum DeployCommand {
-    /// Validate a deployment spec offline and report all issues
-    ///
-    /// Exits non-zero when any error-severity finding is present. Warnings are
-    /// printed but do not affect the exit code.
-    ValidateOffline {
-        /// Path to the deployment spec TOML file
-        spec: PathBuf,
-        /// Directory to resolve relative `wasm_path` values from
-        /// (defaults to the workspace root)
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        /// Print the report as JSON
-        #[arg(long, default_value_t = false)]
-        json: bool,
-        /// Do not exit non-zero on warnings
-        #[arg(long, default_value_t = false)]
-        warn_only: bool,
     },
 }
 
@@ -865,6 +909,78 @@ fn run_deploy(cmd: &DeployCommand) -> Result<()> {
                 }
                 if let Some(path) = receipt_out {
                     println!("  receipt: {}", path.display());
+                }
+            }
+            Ok(())
+        }
+        DeployCommand::ValidateOffline {
+            spec,
+            workspace,
+            json,
+            warn_only,
+        } => {
+            use crate::deploy_config::{DeploymentSpec, DeploymentValidator};
+
+            let spec_path = resolve_path(&cwd_root(), spec);
+            let parsed = DeploymentSpec::load(&spec_path)?;
+            if let Some(stem) = spec_path.file_stem().and_then(|s| s.to_str()) {
+                if stem != parsed.name() {
+                    return Err(ToolkitError::ExecutionError(format!(
+                        "deployment spec `{}` declares name `{}`, which does not match filename stem `{stem}`",
+                        spec_path.display(),
+                        parsed.name()
+                    )));
+                }
+            }
+
+            let root = normalize_workspace_root(workspace);
+            let report = DeploymentValidator::new(&root).validate(&parsed);
+            if *json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.render(parsed.name()));
+            }
+            if !report.passed() {
+                return Err(ToolkitError::ExecutionError(format!(
+                    "deployment spec `{}` failed validation with {} error(s)",
+                    parsed.name(),
+                    report.errors()
+                )));
+            }
+            if !*warn_only && report.warnings() > 0 {
+                // Warnings are informational unless a stricter mode is requested.
+            }
+            Ok(())
+        }
+        DeployCommand::DryRun {
+            spec,
+            workspace,
+            env_dir,
+            json,
+            out,
+            strict_warnings,
+        } => {
+            use crate::deploy_dry_run::{dry_run_from_file, DryRunOptions};
+
+            let spec_path = resolve_path(&cwd_root(), spec);
+            let root = normalize_workspace_root(workspace);
+            let mut options = DryRunOptions::new(root).with_allow_warnings(!*strict_warnings);
+            if let Some(dir) = env_dir {
+                options = options.with_env_config_dir(resolve_path(&cwd_root(), dir));
+            }
+
+            let output = dry_run_from_file(&spec_path, &options)?;
+            if let Some(out_path) = out {
+                let resolved_out = resolve_path(&cwd_root(), out_path);
+                output.write_json(&resolved_out)?;
+            }
+
+            if *json {
+                println!("{}", output.to_json()?);
+            } else {
+                print!("{}", output.render());
+                if let Some(out_path) = out {
+                    println!("  output: {}", resolve_path(&cwd_root(), out_path).display());
                 }
             }
             Ok(())
@@ -1452,6 +1568,31 @@ fn run_scaffold(cmd: &ScaffoldCommand) -> Result<()> {
             }
             Ok(())
         }
+        ScaffoldCommand::Preview {
+            name,
+            description,
+            author,
+            no_tests,
+            file,
+            list_only,
+            json,
+        } => {
+            let mut options = ScaffoldOptions::new(name.clone()).with_tests(!no_tests);
+            if let Some(description) = description {
+                options = options.with_description(description.clone());
+            }
+            if let Some(author) = author {
+                options = options.with_author(author.clone());
+            }
+            let scaffolder = Scaffolder::new(options);
+            let preview = scaffolder.preview(file.as_deref())?;
+            if *json {
+                println!("{}", preview.to_json()?);
+            } else {
+                print!("{}", preview.render_text(!*list_only));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1797,6 +1938,31 @@ fn run_security(cmd: &SecurityCommand) -> Result<()> {
                 return Err(ToolkitError::ExecutionError(format!(
                     "{} audit allowlist error(s)",
                     checked.errors()
+                )));
+            }
+            Ok(())
+        }
+        SecurityCommand::AccessControl { paths, json } => {
+            let root = normalize_workspace_root(&PathBuf::from("."));
+            let roots: Vec<PathBuf> = if paths.is_empty() {
+                vec![root.join("contracts")]
+            } else {
+                paths.iter().map(|path| resolve_path(&cwd_root(), path)).collect()
+            };
+            let checked = crate::access_control_audit::scan_paths(&roots).map_err(|error| {
+                ToolkitError::ExecutionError(format!(
+                    "access-control audit could not read source: {error}"
+                ))
+            })?;
+            if *json {
+                println!("{}", checked.to_json());
+            } else {
+                print!("{}", checked.render());
+            }
+            if !checked.passed() {
+                return Err(ToolkitError::ExecutionError(format!(
+                    "{} contract entrypoint(s) need authorization review",
+                    checked.findings.len()
                 )));
             }
             Ok(())

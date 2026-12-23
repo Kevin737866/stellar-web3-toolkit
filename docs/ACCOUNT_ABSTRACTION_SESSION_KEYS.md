@@ -6,7 +6,7 @@ This guide details the session-based UX capability, session key lifecycle, trans
 
 ## 1. Architecture & Overview
 
-Session-based account abstraction allows users to sign transactions via short-lived, constrained **Session Keys** without repeatedly prompting wallet popup approvals or exposing primary master private keys.
+Session-based account abstraction allows users to sign transactions via short-lived, constrained **Session Keys** without repeatedly prompting wallet popup approvals or exposing primary master private keys..
 
 ```text
 +-----------------------+         +----------------------------+

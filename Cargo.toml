@@ -22,6 +22,8 @@ members = [
     "contracts/rwa-fractionalizer",
     "contracts/airdrop-merkle",
     "contracts/token-locker",
+    "contracts/reentrancy-guard",
+    "contracts/governance",
     "contracts/bridge-pause-guard",
     "contracts/governance",
     "contracts/yield-farm",
