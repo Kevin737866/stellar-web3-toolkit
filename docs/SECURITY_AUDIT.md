@@ -276,3 +276,23 @@ For questions about this security audit, please contact:
 
 ---
 *This audit report is confidential and intended for the development team only. Do not distribute without proper authorization.*
+
+## Current review guidance: access control and reentrancy
+
+The historical findings above describe the HTLC audit state at its audit date;
+do not treat that report as proof that an issue is currently present or fixed.
+For each review, inspect the exact checked-out contract source and run the
+current tooling:
+
+```bash
+stellar-toolkit security access-control --path contracts
+```
+
+The command is heuristic: manually trace authorization helpers, state-changing
+entrypoints, and external contract calls. Add rejection tests for missing
+authorization and verify checks-effects-interactions ordering around every
+token transfer, callback, and governance target call. The governance contract
+uses the shared `reentrancy-guard`, but that helper is not automatically applied
+to other contracts. See [the audit procedure](ACCESS_CONTROL_AUDIT.md),
+[the threat model](THREAT_MODEL.md), and
+[the reentrancy guide](REENTRANCY_GUARD.md).

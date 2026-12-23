@@ -27,6 +27,8 @@ disagree, the code and its tests win — this is a map, not a specification.
 | C7 | Self-dealing via the fee path — a swap to the pool's own address | Fee rounded into the caller's pocket | Recipient is never the pool address | `contracts/amm-pool` tests |
 | C8 | Flash-loan `k` check bypass | Pool drained without repaying | Post-repayment balances checked against adjusted reserves (`flash_k_ok`) | `math_tests::flash_repay_satisfies_k` |
 | C9 | Quorum forged by one signer answering repeatedly | A single key controls a "multi-party" decision | Confirmations are counted **distinctly** (`count_distinct_voters`) and capped at the validator-set size | `math_tests::duplicate_confirmations_count_once`, `large_validator_set_uses_the_fallback_path` |
+| C10 | Reentrant callback during token or governed execution | Duplicate state transitions or spending escrow twice | Shared Soroban `reentrancy-guard` around the governance contract's external-call paths; checks-effects-interactions and transaction rollback | `contracts/reentrancy-guard` tests; governance token reserve invariant |
+| C11 | Unauthenticated contract entrypoint | Privileged state change by an arbitrary caller | Explicit `require_auth` or a documented authorization helper at the entrypoint | `stellar-toolkit security access-control` review report plus per-contract rejection tests |
 
 ### 1.2 Host-side tooling (`crates/`)
 
@@ -160,6 +162,13 @@ For a review of this repository, the artefacts to request, in order:
 5. `wasm-checksums.txt` plus `scripts/verify-bytecode.sh --reference …` output.
 6. For the HTLC and AMM specifically, `docs/SECURITY_AUDIT.md` and the
    `#[should_panic]` tests that pin the rejection paths.
+7. `stellar-toolkit security access-control --path contracts` and the
+   authorization-helper call paths for every reported entrypoint.
+8. For governance, `docs/GOVERNANCE_VOTING.md`, the token-supply snapshot,
+   quorum and threshold configuration, timelock ledger, and target-call payload.
+9. For contract-to-contract calls, the guard coverage and checks-effects-
+   interactions ordering; the reusable Soroban helper is documented in
+   `docs/REENTRANCY_GUARD.md`.
 
 ### Adding a mitigation
 
@@ -169,10 +178,15 @@ A mitigation is not finished until:
 - [ ] there is a test that fails if it is removed (`#[should_panic]` for the
       rejected path, not just a happy-path assertion);
 - [ ] it appears in the table above with the file or test that enforces it.
+- [ ] public state-changing contract entrypoints are reviewed with
+      `stellar-toolkit security access-control`.
 
 ## See also
 
 - [`docs/KEY_MANAGEMENT.md`](KEY_MANAGEMENT.md)
 - [`docs/INFORMAL_VERIFICATION.md`](INFORMAL_VERIFICATION.md)
 - [`docs/SECURITY_AUDIT.md`](SECURITY_AUDIT.md)
+- [`docs/ACCESS_CONTROL_AUDIT.md`](ACCESS_CONTROL_AUDIT.md)
+- [`docs/REENTRANCY_GUARD.md`](REENTRANCY_GUARD.md)
+- [`docs/GOVERNANCE_VOTING.md`](GOVERNANCE_VOTING.md)
 - [`SECURITY.md`](../SECURITY.md)
