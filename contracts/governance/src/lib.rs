@@ -1,52 +1,73 @@
+//! Token-holder governance and treasury execution for Soroban.
+//!
+//! Voting power is escrowed in the contract. Creating a proposal snapshots the
+//! total escrowed power, and deposits/withdrawals are disabled until every
+//! active ballot is finalized, cancelled, or vetoed. This keeps individual
+//! voting power consistent with the proposal snapshot without relying on
+//! historical SEP-41 balance queries.
+//!
+//! Ballots use quadratic cost: requesting `n` votes consumes `n * n` units of
+//! the voter's escrowed power. The quorum denominator is the proposal's
+//! snapshot power and participation includes abstentions; the approval
+//! threshold is measured against For + Against quadratic votes.
+//!
+//! # Proposal lifecycle
+//!
+//! ```text
+//! Active --finalize after voting window--> Queued --timelock--> Executed
+//!    |                                        |
+//!    +--quorum/threshold not met--> Defeated  +--proposer cancel--> Canceled
+//!    +--proposer cancel-----------> Canceled  +--vetoer veto------> Vetoed
+//!    +--vetoer veto---------------> Vetoed
+//! ```
+//!
+//! A proposal transfers a fixed amount of the configured treasury token to a
+//! recipient. Governance escrow is protected even when the governance token is
+//! also the treasury token.
+
 #![no_std]
 
-//! Token-backed quadratic-conviction governance with a timelocked execution queue.
-
-use reentrancy_guard::with_guard;
-use soroban_sdk::token::TokenClient;
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol, Val, Vec,
+    contract, contractimpl, contracttype, symbol_short, token::TokenClient, Address, Env,
 };
 
-/// Quorum and threshold use basis points; `10_000` represents 100%.
-pub const BPS_SCALE: u32 = 10_000;
-/// Longest voting period supported by this contract.
-pub const MAX_VOTING_PERIOD: u32 = 120_960;
-/// Fixed-point precision for quadratic-conviction vote weight.
-pub const WEIGHT_SCALE: u128 = 10_000;
-/// Maximum proposal title in bytes.
-pub const MAX_TITLE_BYTES: u32 = 128;
-/// Maximum proposal description in bytes.
-pub const MAX_DESCRIPTION_BYTES: u32 = 4_096;
-/// Maximum argument count in a queued execution call.
-pub const MAX_PROPOSAL_ARGS: u32 = 16;
-
+const BPS_DENOMINATOR: i128 = 10_000;
+const MAX_PROPOSAL_LIFETIME: u32 = 100_000;
 const TTL_THRESHOLD: u32 = 100_000;
-const TTL_BUMP: u32 = 300_000;
+const TTL_BUMP: u32 = 200_000;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GovernanceConfig {
-    pub token: Address,
+pub struct Config {
+    pub admin: Address,
+    pub vetoer: Address,
+    pub governance_token: Address,
+    pub treasury_token: Address,
     pub quorum_bps: u32,
-    pub threshold_bps: u32,
-    pub timelock_ledgers: u32,
+    pub approval_threshold_bps: u32,
+    pub proposal_threshold: i128,
+    pub voting_period: u32,
+    pub timelock: u32,
+    pub total_escrowed: i128,
+    pub active_proposals: u32,
+    pub next_proposal_id: u32,
+    pub snapshot_lock_until: u32,
 }
 
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProposalState {
-    Scheduled,
-    Voting,
-    AwaitingFinalization,
+pub enum ProposalStatus {
+    Active,
     Queued,
     Defeated,
     Executed,
+    Canceled,
+    Vetoed,
 }
 
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Support {
+pub enum VoteChoice {
     For,
     Against,
     Abstain,
@@ -57,641 +78,720 @@ pub enum Support {
 pub struct Proposal {
     pub id: u32,
     pub proposer: Address,
-    pub title: String,
-    pub description: String,
-    pub target: Address,
-    pub method: Symbol,
-    pub args: Vec<Val>,
-    pub snapshot_supply: i128,
+    pub recipient: Address,
+    pub amount: i128,
+    pub snapshot_power: i128,
     pub start_ledger: u32,
     pub end_ledger: u32,
-    pub execute_after_ledger: u32,
-    pub participating_tokens: u128,
-    pub votes_for: u128,
-    pub votes_against: u128,
-    pub votes_abstain: u128,
-    pub state: ProposalState,
+    pub eta: u32,
+    pub votes_for: i128,
+    pub votes_against: i128,
+    pub votes_abstain: i128,
+    pub participating_power: i128,
+    pub status: ProposalStatus,
 }
 
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
     Config,
-    ProposalCounter,
-    LockedTotal,
+    Escrow(Address),
+    Delegate(Address),
     Proposal(u32),
-    Voted(u32, Address),
-    Locked(u32, Address),
+    HasVoted(u32, Address),
 }
 
 #[contract]
 pub struct Governance;
 
-fn config(env: &Env) -> GovernanceConfig {
-    let value = env
-        .storage()
+fn read_config(env: &Env) -> Config {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, TTL_BUMP);
+    env.storage()
         .instance()
         .get(&DataKey::Config)
-        .expect("governance not initialized");
-    bump_instance_ttl(env);
-    value
+        .unwrap_or_else(|| panic!("governance is not initialized"))
 }
 
-fn bump_instance_ttl(env: &Env) {
+fn write_config(env: &Env, config: &Config) {
+    env.storage().instance().set(&DataKey::Config, config);
     env.storage()
         .instance()
         .extend_ttl(TTL_THRESHOLD, TTL_BUMP);
 }
 
-fn proposal(env: &Env, id: u32) -> Proposal {
+fn escrow_balance(env: &Env, voter: &Address) -> i128 {
+    let key = DataKey::Escrow(voter.clone());
+    let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    if balance > 0 {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+    }
+    balance
+}
+
+fn write_escrow_balance(env: &Env, voter: &Address, balance: i128) {
+    let key = DataKey::Escrow(voter.clone());
+    if balance == 0 {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &balance);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+    }
+}
+
+fn read_proposal(env: &Env, id: u32) -> Proposal {
     let key = DataKey::Proposal(id);
-    let stored = env
+    let proposal: Proposal = env
         .storage()
         .persistent()
         .get(&key)
-        .unwrap_or_else(|| panic!("proposal not found"));
+        .unwrap_or_else(|| panic!("unknown proposal"));
     env.storage()
         .persistent()
         .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
-    bump_instance_ttl(env);
-    stored
+    proposal
 }
 
-fn store_proposal(env: &Env, value: &Proposal) {
-    let key = DataKey::Proposal(value.id);
-    env.storage().persistent().set(&key, value);
+fn write_proposal(env: &Env, proposal: &Proposal) {
+    let key = DataKey::Proposal(proposal.id);
+    env.storage().persistent().set(&key, proposal);
     env.storage()
         .persistent()
         .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
 }
 
-fn isqrt(value: u128) -> u128 {
-    if value < 2 {
-        return value;
-    }
-
-    let mut root = 1u128 << (128 - value.leading_zeros()).div_ceil(2);
-    loop {
-        let next = u128::midpoint(root, value / root);
-        if next >= root {
-            return root;
-        }
-        root = next;
-    }
+fn required_power(total: i128, bps: u32) -> i128 {
+    let bps = i128::from(bps);
+    let whole = (total / BPS_DENOMINATOR) * bps;
+    let remainder = (total % BPS_DENOMINATOR) * bps;
+    whole + (remainder + BPS_DENOMINATOR - 1) / BPS_DENOMINATOR
 }
 
-fn vote_weight(amount: i128, lock_ledgers: u32) -> u128 {
-    assert!(amount > 0, "vote amount must be positive");
+fn active_proposal_done(env: &Env, config: &mut Config) {
+    config.active_proposals = config
+        .active_proposals
+        .checked_sub(1)
+        .unwrap_or_else(|| panic!("active proposal count underflow"));
+    write_config(env, config);
+}
+
+fn record_vote(
+    env: &Env,
+    actor: &Address,
+    voter: &Address,
+    proposal_id: u32,
+    choice: VoteChoice,
+    votes: u32,
+) {
+    let mut proposal = read_proposal(env, proposal_id);
     assert!(
-        amount <= i128::from(u64::MAX),
-        "vote amount exceeds supported range"
+        proposal.status == ProposalStatus::Active,
+        "proposal is not active"
     );
-    assert!(lock_ledgers > 0, "vote lock must be positive");
-
-    let squared = (amount as u128)
-        .checked_mul(u128::from(lock_ledgers.min(MAX_VOTING_PERIOD)))
-        .and_then(|value| value.checked_mul(WEIGHT_SCALE * WEIGHT_SCALE))
-        .expect("vote weight overflow")
-        / u128::from(MAX_VOTING_PERIOD);
-    isqrt(squared)
-}
-
-fn mul_div_ceil(value: u128, multiplier: u32, denominator: u32) -> u128 {
-    let denominator = u128::from(denominator);
-    let multiplier = u128::from(multiplier);
-    let whole = (value / denominator)
-        .checked_mul(multiplier)
-        .expect("threshold calculation overflow");
-    let remainder = (value % denominator)
-        .checked_mul(multiplier)
-        .expect("threshold calculation overflow");
-    whole + remainder.div_ceil(denominator)
-}
-
-fn proposal_passes(value: &Proposal, settings: &GovernanceConfig) -> bool {
-    let quorum = mul_div_ceil(
-        value.snapshot_supply as u128,
-        settings.quorum_bps,
-        BPS_SCALE,
+    assert!(
+        env.ledger().sequence() < proposal.end_ledger,
+        "voting period has ended"
     );
-    if value.participating_tokens < quorum {
-        return false;
-    }
+    assert!(votes > 0, "vote count must be positive");
+    assert!(
+        actor == voter
+            || env
+                .storage()
+                .persistent()
+                .get::<_, Address>(&DataKey::Delegate(voter.clone()))
+                .as_ref()
+                == Some(actor),
+        "actor is not the voter or its delegate"
+    );
 
-    let decisive_votes = value
-        .votes_for
-        .checked_add(value.votes_against)
-        .expect("vote total overflow");
-    if decisive_votes == 0 {
-        return false;
-    }
+    let vote_key = DataKey::HasVoted(proposal_id, voter.clone());
+    assert!(
+        !env.storage().persistent().has(&vote_key),
+        "voter has already voted"
+    );
+    let power = escrow_balance(env, voter);
+    let votes = i128::from(votes);
+    let cost = votes * votes;
+    assert!(power >= cost, "insufficient quadratic voting power");
 
-    value.votes_for >= mul_div_ceil(decisive_votes, settings.threshold_bps, BPS_SCALE)
+    match choice {
+        VoteChoice::For => {
+            proposal.votes_for = proposal
+                .votes_for
+                .checked_add(votes)
+                .unwrap_or_else(|| panic!("vote tally overflow"));
+        }
+        VoteChoice::Against => {
+            proposal.votes_against = proposal
+                .votes_against
+                .checked_add(votes)
+                .unwrap_or_else(|| panic!("vote tally overflow"));
+        }
+        VoteChoice::Abstain => {
+            proposal.votes_abstain = proposal
+                .votes_abstain
+                .checked_add(votes)
+                .unwrap_or_else(|| panic!("vote tally overflow"));
+        }
+    }
+    proposal.participating_power = proposal
+        .participating_power
+        .checked_add(cost)
+        .unwrap_or_else(|| panic!("participation tally overflow"));
+
+    env.storage().persistent().set(&vote_key, &true);
+    env.storage()
+        .persistent()
+        .extend_ttl(&vote_key, TTL_THRESHOLD, TTL_BUMP);
+    write_proposal(env, &proposal);
+    env.events().publish(
+        (symbol_short!("vote"), proposal_id, voter.clone()),
+        (choice, votes, cost),
+    );
 }
 
 #[contractimpl]
 impl Governance {
-    /// Configure the voting token, quorum, approval threshold and execution delay.
+    /// One-time configuration. Both the voting period and timelock are in
+    /// ledgers, and their sum may not exceed `MAX_PROPOSAL_LIFETIME`.
+    #[allow(clippy::too_many_arguments)]
     pub fn initialize(
         env: Env,
         admin: Address,
-        token: Address,
+        vetoer: Address,
+        governance_token: Address,
+        treasury_token: Address,
         quorum_bps: u32,
-        threshold_bps: u32,
-        timelock_ledgers: u32,
+        approval_threshold_bps: u32,
+        proposal_threshold: i128,
+        voting_period: u32,
+        timelock: u32,
     ) {
         admin.require_auth();
         assert!(
             !env.storage().instance().has(&DataKey::Config),
-            "governance already initialized"
+            "already initialized"
         );
         assert!(
-            (1..=BPS_SCALE).contains(&quorum_bps),
+            (1..=10_000).contains(&quorum_bps),
             "quorum must be between 1 and 10000 bps"
         );
         assert!(
-            (1..=BPS_SCALE).contains(&threshold_bps),
-            "threshold must be between 1 and 10000 bps"
+            (1..=10_000).contains(&approval_threshold_bps),
+            "approval threshold must be between 1 and 10000 bps"
         );
+        assert!(proposal_threshold > 0, "proposal threshold must be positive");
+        assert!(voting_period > 0, "voting period must be positive");
+        assert!(timelock > 0, "timelock must be positive");
         assert!(
-            (1..=MAX_VOTING_PERIOD).contains(&timelock_ledgers),
-            "timelock is outside the supported range"
+            voting_period
+                .checked_add(timelock)
+                .is_some_and(|lifetime| lifetime <= MAX_PROPOSAL_LIFETIME),
+            "proposal lifetime exceeds the supported maximum"
         );
 
-        env.storage().instance().set(
-            &DataKey::Config,
-            &GovernanceConfig {
-                token,
+        write_config(
+            &env,
+            &Config {
+                admin,
+                vetoer,
+                governance_token,
+                treasury_token,
                 quorum_bps,
-                threshold_bps,
-                timelock_ledgers,
+                approval_threshold_bps,
+                proposal_threshold,
+                voting_period,
+                timelock,
+                total_escrowed: 0,
+                active_proposals: 0,
+                next_proposal_id: 0,
+                snapshot_lock_until: 0,
             },
         );
-        bump_instance_ttl(&env);
-        env.events().publish(
-            (symbol_short!("gov_init"), admin),
-            (quorum_bps, threshold_bps, timelock_ledgers),
-        );
+        env.events().publish((symbol_short!("init"),), ());
     }
 
-    /// Create a proposal with a bounded voting window and an on-chain call payload.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_proposal(
-        env: Env,
-        proposer: Address,
-        title: String,
-        description: String,
-        target: Address,
-        method: Symbol,
-        args: Vec<Val>,
-        start_ledger: u32,
-        end_ledger: u32,
-    ) -> u32 {
-        with_guard(&env, || {
-            proposer.require_auth();
-            let settings = config(&env);
-            assert!(!title.is_empty(), "proposal title must not be empty");
-            assert!(
-                title.len() <= MAX_TITLE_BYTES,
-                "proposal title is too long"
-            );
-            assert!(
-                description.len() <= MAX_DESCRIPTION_BYTES,
-                "proposal description is too long"
-            );
-            assert!(
-                args.len() <= MAX_PROPOSAL_ARGS,
-                "proposal has too many execution arguments"
-            );
+    pub fn config(env: Env) -> Config {
+        read_config(&env)
+    }
 
-            let current = env.ledger().sequence();
-            assert!(start_ledger >= current, "proposal starts in the past");
-            assert!(end_ledger > start_ledger, "invalid voting window");
-            assert!(
-                end_ledger - start_ledger <= MAX_VOTING_PERIOD,
-                "voting period is too long"
-            );
-            assert!(
-                end_ledger - current <= MAX_VOTING_PERIOD,
-                "proposal end is too far in the future"
-            );
+    pub fn proposal(env: Env, proposal_id: u32) -> Proposal {
+        read_proposal(&env, proposal_id)
+    }
 
-            let supply = TokenClient::new(&env, &settings.token).total_supply();
-            assert!(supply > 0, "governance token supply must be positive");
+    pub fn voting_power(env: Env, voter: Address) -> i128 {
+        escrow_balance(&env, &voter)
+    }
 
-            let id = env
-                .storage()
-                .instance()
-                .get::<_, u32>(&DataKey::ProposalCounter)
-                .unwrap_or(0)
-                .checked_add(1)
-                .expect("proposal id overflow");
+    /// Escrows governance tokens and adds the deposited amount to voting power.
+    pub fn deposit(env: Env, voter: Address, amount: i128) {
+        voter.require_auth();
+        let mut config = read_config(&env);
+        assert!(
+            env.ledger().sequence() >= config.snapshot_lock_until,
+            "voting power is snapshotted"
+        );
+        assert!(amount > 0, "deposit must be positive");
+        let balance = escrow_balance(&env, &voter)
+            .checked_add(amount)
+            .unwrap_or_else(|| panic!("voting power overflow"));
+        config.total_escrowed = config
+            .total_escrowed
+            .checked_add(amount)
+            .unwrap_or_else(|| panic!("total voting power overflow"));
+        TokenClient::new(&env, &config.governance_token).transfer(
+            &voter,
+            &env.current_contract_address(),
+            &amount,
+        );
+        write_escrow_balance(&env, &voter, balance);
+        write_config(&env, &config);
+        env.events()
+            .publish((symbol_short!("deposit"), voter), amount);
+    }
+
+    /// Releases escrow only when no proposal is actively collecting votes.
+    pub fn withdraw(env: Env, voter: Address, amount: i128) {
+        voter.require_auth();
+        let mut config = read_config(&env);
+        assert!(
+            env.ledger().sequence() >= config.snapshot_lock_until,
+            "voting power is snapshotted"
+        );
+        assert!(amount > 0, "withdrawal must be positive");
+        let balance = escrow_balance(&env, &voter);
+        assert!(balance >= amount, "insufficient escrowed balance");
+        write_escrow_balance(&env, &voter, balance - amount);
+        config.total_escrowed -= amount;
+        write_config(&env, &config);
+        TokenClient::new(&env, &config.governance_token).transfer(
+            &env.current_contract_address(),
+            &voter,
+            &amount,
+        );
+        env.events()
+            .publish((symbol_short!("withdraw"), voter), amount);
+    }
+
+    /// Assigns or clears the voter's single delegate. The voter remains the
+    /// ballot identity, so a delegate cannot count the same escrow twice.
+    pub fn set_delegate(env: Env, voter: Address, delegate: Option<Address>) {
+        voter.require_auth();
+        if let Some(address) = delegate {
+            assert!(address != voter, "cannot delegate to yourself");
+            let key = DataKey::Delegate(voter.clone());
+            env.storage().persistent().set(&key, &address);
             env.storage()
-                .instance()
-                .set(&DataKey::ProposalCounter, &id);
+                .persistent()
+                .extend_ttl(&key, TTL_THRESHOLD, TTL_BUMP);
+            env.events()
+                .publish((symbol_short!("delegate"), voter), address);
+        } else {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Delegate(voter.clone()));
+            env.events()
+                .publish((symbol_short!("delegate"), voter), ());
+        }
+    }
 
-            let state = if current < start_ledger {
-                ProposalState::Scheduled
-            } else {
-                ProposalState::Voting
-            };
-            let value = Proposal {
+    /// Opens an executable treasury proposal. The proposer must hold at least
+    /// the configured proposal threshold in escrow.
+    pub fn propose(env: Env, proposer: Address, recipient: Address, amount: i128) -> u32 {
+        proposer.require_auth();
+        let mut config = read_config(&env);
+        assert!(amount > 0, "proposal amount must be positive");
+        assert!(
+            escrow_balance(&env, &proposer) >= config.proposal_threshold,
+            "proposer does not meet the proposal threshold"
+        );
+        let id = config.next_proposal_id;
+        config.next_proposal_id = id
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("proposal id space exhausted"));
+        config.active_proposals = config
+            .active_proposals
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("active proposal count overflow"));
+        let start = env.ledger().sequence();
+        let end = start
+            .checked_add(config.voting_period)
+            .unwrap_or_else(|| panic!("voting end ledger overflow"));
+        config.snapshot_lock_until = config.snapshot_lock_until.max(end);
+        write_config(&env, &config);
+
+        write_proposal(
+            &env,
+            &Proposal {
                 id,
                 proposer: proposer.clone(),
-                title,
-                description,
-                target,
-                method,
-                args,
-                snapshot_supply: supply,
-                start_ledger,
-                end_ledger,
-                execute_after_ledger: 0,
-                participating_tokens: 0,
+                recipient: recipient.clone(),
+                amount,
+                snapshot_power: config.total_escrowed,
+                start_ledger: start,
+                end_ledger: end,
+                eta: 0,
                 votes_for: 0,
                 votes_against: 0,
                 votes_abstain: 0,
-                state,
-            };
-            store_proposal(&env, &value);
-            env.events().publish(
-                (symbol_short!("proposal"), id),
-                (proposer, start_ledger, end_ledger),
-            );
-            id
-        })
+                participating_power: 0,
+                status: ProposalStatus::Active,
+            },
+        );
+        env.events().publish(
+            (symbol_short!("proposal"), symbol_short!("create"), id),
+            (proposer, recipient, amount, start, end),
+        );
+        id
     }
 
-    /// Lock voting tokens until the voting period ends and cast one vote.
+    /// Casts the caller's own quadratic ballot. `votes` costs `votes²` escrow
+    /// units.
     pub fn cast_vote(
         env: Env,
         voter: Address,
         proposal_id: u32,
-        support: Support,
-        amount: i128,
+        choice: VoteChoice,
+        votes: u32,
     ) {
-        with_guard(&env, || {
-            voter.require_auth();
-            let settings = config(&env);
-            let mut value = proposal(&env, proposal_id);
-            let current = env.ledger().sequence();
-            assert!(
-                current >= value.start_ledger && current < value.end_ledger,
-                "proposal is not in its voting period"
-            );
-            assert!(
-                matches!(value.state, ProposalState::Scheduled | ProposalState::Voting),
-                "proposal does not accept votes"
-            );
-            assert!(
-                amount > 0 && amount <= i128::from(u64::MAX),
-                "vote amount is outside supported range"
-            );
-            let voted_key = DataKey::Voted(proposal_id, voter.clone());
-            assert!(
-                !env.storage().persistent().has(&voted_key),
-                "voter has already voted"
-            );
-
-            let weight = vote_weight(amount, value.end_ledger - current);
-            let amount_u128 = amount as u128;
-            value.participating_tokens = value
-                .participating_tokens
-                .checked_add(amount_u128)
-                .expect("participating token total overflow");
-            match support {
-                Support::For => {
-                    value.votes_for = value
-                        .votes_for
-                        .checked_add(weight)
-                        .expect("vote total overflow");
-                }
-                Support::Against => {
-                    value.votes_against = value
-                        .votes_against
-                        .checked_add(weight)
-                        .expect("vote total overflow");
-                }
-                Support::Abstain => {
-                    value.votes_abstain = value
-                        .votes_abstain
-                        .checked_add(weight)
-                        .expect("vote total overflow");
-                }
-            }
-            value.state = ProposalState::Voting;
-            store_proposal(&env, &value);
-            env.storage().persistent().set(&voted_key, &true);
-            env.storage()
-                .persistent()
-                .extend_ttl(&voted_key, TTL_THRESHOLD, TTL_BUMP);
-            let locked_key = DataKey::Locked(proposal_id, voter.clone());
-            env.storage().persistent().set(&locked_key, &amount);
-            env.storage()
-                .persistent()
-                .extend_ttl(&locked_key, TTL_THRESHOLD, TTL_BUMP);
-            let locked_total = env
-                .storage()
-                .instance()
-                .get::<_, u128>(&DataKey::LockedTotal)
-                .unwrap_or(0)
-                .checked_add(amount_u128)
-                .expect("locked token total overflow");
-            env.storage()
-                .instance()
-                .set(&DataKey::LockedTotal, &locked_total);
-
-            TokenClient::new(&env, &settings.token).transfer(
-                &voter,
-                &env.current_contract_address(),
-                &amount,
-            );
-            env.events().publish(
-                (symbol_short!("vote"), proposal_id),
-                (voter, support, weight),
-            );
-        });
+        voter.require_auth();
+        record_vote(&env, &voter, &voter, proposal_id, choice, votes);
     }
 
-    /// Close voting, applying token-supply quorum and conviction-weight threshold.
-    pub fn finalize_proposal(env: Env, proposal_id: u32) -> ProposalState {
-        with_guard(&env, || {
-            let settings = config(&env);
-            let mut value = proposal(&env, proposal_id);
-            assert!(
-                env.ledger().sequence() >= value.end_ledger,
-                "voting period has not ended"
-            );
-            assert!(
-                matches!(value.state, ProposalState::Scheduled | ProposalState::Voting),
-                "proposal is already finalized"
-            );
-
-            if proposal_passes(&value, &settings) {
-                value.state = ProposalState::Queued;
-                value.execute_after_ledger = env
-                    .ledger()
-                    .sequence()
-                    .checked_add(settings.timelock_ledgers)
-                    .expect("execution ledger overflow");
-            } else {
-                value.state = ProposalState::Defeated;
-            }
-            store_proposal(&env, &value);
-            env.events().publish(
-                (symbol_short!("finalize"), proposal_id),
-                (value.state, value.execute_after_ledger),
-            );
-            value.state
-        })
+    /// Casts a voter's ballot through its configured delegate.
+    pub fn cast_vote_as_delegate(
+        env: Env,
+        delegate: Address,
+        voter: Address,
+        proposal_id: u32,
+        choice: VoteChoice,
+        votes: u32,
+    ) {
+        delegate.require_auth();
+        record_vote(&env, &delegate, &voter, proposal_id, choice, votes);
     }
 
-    /// Execute an approved proposal after its timelock; failed calls roll back the state change.
-    pub fn execute_proposal(env: Env, proposal_id: u32) {
-        with_guard(&env, || {
-            let mut value = proposal(&env, proposal_id);
-            assert!(
-                value.state == ProposalState::Queued,
-                "proposal is not queued"
-            );
-            assert!(
-                env.ledger().sequence() >= value.execute_after_ledger,
-                "proposal timelock has not expired"
-            );
+    /// Finalizes an ended ballot. Successful proposals enter the timelock;
+    /// defeated proposals become terminal immediately.
+    pub fn finalize(env: Env, proposal_id: u32) -> ProposalStatus {
+        let mut config = read_config(&env);
+        let mut proposal = read_proposal(&env, proposal_id);
+        assert!(
+            proposal.status == ProposalStatus::Active,
+            "proposal is not active"
+        );
+        assert!(
+            env.ledger().sequence() >= proposal.end_ledger,
+            "voting period has not ended"
+        );
 
-            value.state = ProposalState::Executed;
-            store_proposal(&env, &value);
-            let _: Val = env.invoke_contract(&value.target, &value.method, value.args.clone());
-            let settings = config(&env);
-            let locked_total = env
-                .storage()
-                .instance()
-                .get::<_, u128>(&DataKey::LockedTotal)
-                .unwrap_or(0);
-            assert!(
-                locked_total <= i128::MAX as u128,
-                "locked token total exceeds supported range"
-            );
-            let governance_balance =
-                TokenClient::new(&env, &settings.token).balance(&env.current_contract_address());
-            assert!(
-                governance_balance >= i128::try_from(locked_total).expect("range checked"),
-                "execution may not spend escrowed vote tokens"
-            );
-            env.events()
-                .publish((symbol_short!("executed"), proposal_id), ());
-        });
+        let quorum = proposal.participating_power
+            >= required_power(proposal.snapshot_power, config.quorum_bps);
+        let decided_votes = proposal
+            .votes_for
+            .checked_add(proposal.votes_against)
+            .unwrap_or_else(|| panic!("vote tally overflow"));
+        let approval = decided_votes > 0
+            && proposal.votes_for
+                >= required_power(decided_votes, config.approval_threshold_bps);
+        let status = if quorum && approval {
+            proposal.status = ProposalStatus::Queued;
+            proposal.eta = env
+                .ledger()
+                .sequence()
+                .checked_add(config.timelock)
+                .unwrap_or_else(|| panic!("execution ledger overflow"));
+            ProposalStatus::Queued
+        } else {
+            proposal.status = ProposalStatus::Defeated;
+            ProposalStatus::Defeated
+        };
+        active_proposal_done(&env, &mut config);
+        write_proposal(&env, &proposal);
+        env.events().publish(
+            (symbol_short!("proposal"), symbol_short!("final"), proposal_id),
+            (status, proposal.eta, proposal.participating_power),
+        );
+        status
     }
 
-    /// Return locked tokens after the proposal's voting period has ended.
-    pub fn withdraw_vote_tokens(env: Env, voter: Address, proposal_id: u32) {
-        with_guard(&env, || {
-            voter.require_auth();
-            let settings = config(&env);
-            let value = proposal(&env, proposal_id);
-            assert!(
-                env.ledger().sequence() >= value.end_ledger,
-                "vote tokens remain locked until voting ends"
-            );
-            let key = DataKey::Locked(proposal_id, voter.clone());
-            let amount: i128 = env
-                .storage()
-                .persistent()
-                .get(&key)
-                .unwrap_or_else(|| panic!("no locked vote tokens"));
-            let locked_total = env
-                .storage()
-                .instance()
-                .get::<_, u128>(&DataKey::LockedTotal)
-                .unwrap_or(0)
-                .checked_sub(amount as u128)
-                .expect("locked token total underflow");
-            env.storage()
-                .instance()
-                .set(&DataKey::LockedTotal, &locked_total);
-            env.storage().persistent().remove(&key);
-            TokenClient::new(&env, &settings.token).transfer(
-                &env.current_contract_address(),
-                &voter,
-                &amount,
-            );
-        });
-    }
-
-    /// Read a proposal, including its current scheduled/voting state.
-    pub fn get_proposal(env: Env, proposal_id: u32) -> Proposal {
-        let mut value = proposal(&env, proposal_id);
-        if matches!(value.state, ProposalState::Scheduled | ProposalState::Voting) {
-            let current = env.ledger().sequence();
-            value.state = if current < value.start_ledger {
-                ProposalState::Scheduled
-            } else if current < value.end_ledger {
-                ProposalState::Voting
-            } else {
-                ProposalState::AwaitingFinalization
-            };
+    /// Executes the approved treasury transfer after the proposal timelock.
+    pub fn execute(env: Env, proposal_id: u32) {
+        let mut proposal = read_proposal(&env, proposal_id);
+        assert!(
+            proposal.status == ProposalStatus::Queued,
+            "proposal is not queued"
+        );
+        assert!(
+            env.ledger().sequence() >= proposal.eta,
+            "execution timelock has not elapsed"
+        );
+        let config = read_config(&env);
+        let token = TokenClient::new(&env, &config.treasury_token);
+        let mut protected_escrow = 0;
+        if config.governance_token == config.treasury_token {
+            protected_escrow = config.total_escrowed;
         }
-        value
+        let required_balance = protected_escrow
+            .checked_add(proposal.amount)
+            .unwrap_or_else(|| panic!("treasury amount overflow"));
+        assert!(
+            token.balance(&env.current_contract_address()) >= required_balance,
+            "insufficient unencumbered treasury balance"
+        );
+
+        proposal.status = ProposalStatus::Executed;
+        write_proposal(&env, &proposal);
+        token.transfer(
+            &env.current_contract_address(),
+            &proposal.recipient,
+            &proposal.amount,
+        );
+        env.events().publish(
+            (symbol_short!("proposal"), symbol_short!("exec"), proposal_id),
+            (proposal.recipient, proposal.amount),
+        );
     }
 
-    /// Whether an address has already cast a vote on a proposal.
-    pub fn has_voted(env: Env, proposal_id: u32, voter: Address) -> bool {
-        bump_instance_ttl(&env);
-        env.storage()
-            .persistent()
-            .has(&DataKey::Voted(proposal_id, voter))
+    /// Allows the proposer to cancel an active or queued proposal.
+    pub fn cancel(env: Env, proposal_id: u32, proposer: Address) {
+        proposer.require_auth();
+        let mut config = read_config(&env);
+        let mut proposal = read_proposal(&env, proposal_id);
+        assert!(proposal.proposer == proposer, "only the proposer may cancel");
+        assert!(
+            proposal.status == ProposalStatus::Active
+                || proposal.status == ProposalStatus::Queued,
+            "proposal cannot be canceled"
+        );
+        if proposal.status == ProposalStatus::Active {
+            active_proposal_done(&env, &mut config);
+        }
+        proposal.status = ProposalStatus::Canceled;
+        write_proposal(&env, &proposal);
+        env.events().publish(
+            (symbol_short!("proposal"), symbol_short!("cancel"), proposal_id),
+            proposer,
+        );
+    }
+
+    /// Allows the configured vetoer to stop an active or queued proposal.
+    pub fn veto(env: Env, proposal_id: u32, vetoer: Address) {
+        vetoer.require_auth();
+        let mut config = read_config(&env);
+        assert!(vetoer == config.vetoer, "only the vetoer may veto");
+        let mut proposal = read_proposal(&env, proposal_id);
+        assert!(
+            proposal.status == ProposalStatus::Active
+                || proposal.status == ProposalStatus::Queued,
+            "proposal cannot be vetoed"
+        );
+        if proposal.status == ProposalStatus::Active {
+            active_proposal_done(&env, &mut config);
+        }
+        proposal.status = ProposalStatus::Vetoed;
+        write_proposal(&env, &proposal);
+        env.events().publish(
+            (symbol_short!("proposal"), symbol_short!("veto"), proposal_id),
+            vetoer,
+        );
     }
 }
 
 #[cfg(test)]
-mod tests {
+mod test {
+    extern crate std;
+
     use super::*;
     use soroban_sdk::testutils::{Address as _, Ledger as _};
-    use soroban_sdk::token::{StellarAssetClient, TokenClient};
+    use soroban_sdk::token::StellarAssetClient;
 
-    #[contract]
-    struct ActionTarget;
-
-    #[contracttype]
-    #[derive(Clone)]
-    enum TargetKey {
-        Count,
+    struct Fixture {
+        env: Env,
+        vetoer: Address,
+        alice: Address,
+        proxy: Address,
+        recipient: Address,
+        token: Address,
+        client: GovernanceClient<'static>,
     }
 
-    #[contractimpl]
-    impl ActionTarget {
-        pub fn increment(env: Env) {
-            let count = env
-                .storage()
-                .instance()
-                .get::<_, u32>(&TargetKey::Count)
-                .unwrap_or(0);
-            env.storage()
-                .instance()
-                .set(&TargetKey::Count, &(count + 1));
+    impl Fixture {
+        fn new() -> Self {
+            let env = Env::default();
+            env.mock_all_auths();
+            env.ledger().set_min_persistent_entry_ttl(1_000_000);
+            env.ledger().set_max_entry_ttl(1_000_000);
+            env.ledger().set_sequence_number(1_000);
+            let admin = Address::generate(&env);
+            let vetoer = Address::generate(&env);
+            let alice = Address::generate(&env);
+            let proxy = Address::generate(&env);
+            let recipient = Address::generate(&env);
+            let token = env
+                .register_stellar_asset_contract_v2(admin.clone())
+                .address();
+            let contract_id = env.register_contract(None, Governance);
+            let client = GovernanceClient::new(&env, &contract_id);
+            client.initialize(
+                &admin,
+                &vetoer,
+                &token,
+                &token,
+                &5_000,
+                &5_000,
+                &100,
+                &10,
+                &5,
+            );
+            StellarAssetClient::new(&env, &token).mint(&alice, &1_000);
+            client.deposit(&alice, &1_000);
+            StellarAssetClient::new(&env, &token).mint(&contract_id, &500);
+            Fixture {
+                env,
+                vetoer,
+                alice,
+                proxy,
+                recipient,
+                token,
+                client,
+            }
         }
 
-        pub fn count(env: Env) -> u32 {
-            env.storage()
-                .instance()
-                .get(&TargetKey::Count)
-                .unwrap_or(0)
+        fn propose(&self) -> u32 {
+            self.client.propose(&self.alice, &self.recipient, &50)
         }
-    }
 
-    fn sample_proposal(env: &Env) -> Proposal {
-        Proposal {
-            id: 1,
-            proposer: Address::generate(env),
-            title: String::from_str(env, "Upgrade"),
-            description: String::from_str(env, "Change a parameter"),
-            target: Address::generate(env),
-            method: symbol_short!("update"),
-            args: Vec::new(env),
-            snapshot_supply: 1_000,
-            start_ledger: 1,
-            end_ledger: 100,
-            execute_after_ledger: 0,
-            participating_tokens: 0,
-            votes_for: 0,
-            votes_against: 0,
-            votes_abstain: 0,
-            state: ProposalState::Voting,
+        fn at(&self, ledger: u32) {
+            self.env.ledger().set_sequence_number(ledger);
         }
     }
 
     #[test]
-    fn conviction_weight_is_quadratic_in_balance_and_lock_time() {
-        let one = vote_weight(100, 100);
-        assert_eq!(vote_weight(400, 100), one * 2);
-        assert_eq!(vote_weight(100, 400), one * 2);
-        assert!(vote_weight(100, 1) < one);
-        assert_eq!(
-            vote_weight(100, MAX_VOTING_PERIOD),
-            vote_weight(100, MAX_VOTING_PERIOD + 1)
+    fn quadratic_delegated_ballot_queues_and_executes_after_timelock() {
+        let f = Fixture::new();
+        f.client.set_delegate(&f.alice, &Some(f.proxy.clone()));
+        let id = f.propose();
+        let proposal = f.client.proposal(&id);
+        assert_eq!(proposal.snapshot_power, 1_000);
+
+        // 23 quadratic votes consume 529 of the 1,000 escrowed power.
+        f.client.cast_vote_as_delegate(
+            &f.proxy,
+            &f.alice,
+            &id,
+            &VoteChoice::For,
+            &23,
         );
+        f.at(proposal.end_ledger);
+        assert_eq!(f.client.finalize(&id), ProposalStatus::Queued);
+        let eta = f.client.proposal(&id).eta;
+        assert!(f.client.try_execute(&id).is_err());
+        f.at(eta);
+        f.client.execute(&id);
+
+        assert_eq!(
+            TokenClient::new(&f.env, &f.token).balance(&f.recipient),
+            50
+        );
+        assert_eq!(f.client.proposal(&id).status, ProposalStatus::Executed);
     }
 
     #[test]
-    fn quorum_uses_snapshot_supply_and_threshold_excludes_abstentions() {
-        let env = Env::default();
-        let mut value = sample_proposal(&env);
-        let settings = GovernanceConfig {
-            token: Address::generate(&env),
-            quorum_bps: 5_000,
-            threshold_bps: 6_000,
-            timelock_ledgers: 10,
-        };
-
-        value.participating_tokens = 499;
-        value.votes_for = 100;
-        value.votes_against = 1;
-        value.votes_abstain = 10_000;
-        assert!(!proposal_passes(&value, &settings));
-
-        value.participating_tokens = 500;
-        assert!(proposal_passes(&value, &settings));
-        value.votes_against = 100;
-        assert!(!proposal_passes(&value, &settings));
+    fn quadratic_cost_prevents_overvoting_and_each_voter_votes_once() {
+        let f = Fixture::new();
+        let id = f.propose();
+        assert!(f
+            .client
+            .try_cast_vote(&f.alice, &id, &VoteChoice::For, &32)
+            .is_err());
+        f.client
+            .cast_vote(&f.alice, &id, &VoteChoice::For, &10);
+        assert!(f
+            .client
+            .try_cast_vote(&f.alice, &id, &VoteChoice::Against, &1)
+            .is_err());
     }
 
     #[test]
-    fn threshold_math_does_not_overflow_at_u128_boundaries() {
-        assert_eq!(mul_div_ceil(u128::MAX, BPS_SCALE, BPS_SCALE), u128::MAX);
-        assert_eq!(mul_div_ceil(u128::MAX, 1, BPS_SCALE), u128::MAX.div_ceil(10_000));
+    fn active_ballots_freeze_escrow_and_proposer_can_cancel() {
+        let f = Fixture::new();
+        let id = f.propose();
+        assert!(f.client.try_deposit(&f.alice, &1).is_err());
+        assert!(f.client.try_withdraw(&f.alice, &1).is_err());
+
+        let end = f.client.proposal(&id).end_ledger;
+        f.client.cancel(&id, &f.alice);
+        assert_eq!(f.client.proposal(&id).status, ProposalStatus::Canceled);
+        f.at(end);
+        f.client.deposit(&f.alice, &1);
+        assert_eq!(f.client.voting_power(&f.alice), 1_001);
     }
 
     #[test]
-    fn token_vote_flows_through_quorum_timelock_execution_and_withdrawal() {
-        let env = Env::default();
-        env.mock_all_auths();
-        env.ledger().set_min_persistent_entry_ttl(1_000_000);
-        env.ledger().set_max_entry_ttl(1_000_000);
+    fn ended_ballots_release_the_snapshot_even_before_finalization() {
+        let f = Fixture::new();
+        let id = f.propose();
+        f.at(f.client.proposal(&id).end_ledger);
+        f.client.withdraw(&f.alice, &100);
+        assert_eq!(f.client.voting_power(&f.alice), 900);
+    }
 
-        let admin = Address::generate(&env);
-        let voter = Address::generate(&env);
-        let token = env
-            .register_stellar_asset_contract_v2(admin.clone())
-            .address();
-        StellarAssetClient::new(&env, &token).mint(&voter, &1_000);
+    #[test]
+    fn quorum_and_approval_threshold_are_both_required() {
+        let f = Fixture::new();
+        let id = f.propose();
+        f.client
+            .cast_vote(&f.alice, &id, &VoteChoice::Against, &23);
+        f.at(f.client.proposal(&id).end_ledger);
+        assert_eq!(f.client.finalize(&id), ProposalStatus::Defeated);
+    }
 
-        let governance_id = env.register_contract(None, Governance);
-        let governance = GovernanceClient::new(&env, &governance_id);
-        governance.initialize(&admin, &token, &5_000, &6_000, &10);
+    #[test]
+    fn insufficient_participation_defeats_proposal() {
+        let f = Fixture::new();
+        let id = f.propose();
+        f.client
+            .cast_vote(&f.alice, &id, &VoteChoice::For, &10);
+        f.at(f.client.proposal(&id).end_ledger);
+        assert_eq!(f.client.finalize(&id), ProposalStatus::Defeated);
+    }
 
-        let target_id = env.register_contract(None, ActionTarget);
-        let current = env.ledger().sequence();
-        let end = current + 5;
-        let proposal_id = governance.create_proposal(
-            &voter,
-            &String::from_str(&env, "Increment counter"),
-            &String::from_str(&env, "Exercise delayed execution"),
-            &target_id,
-            &symbol_short!("increment"),
-            &Vec::new(&env),
-            &current,
-            &end,
-        );
-        governance.cast_vote(&voter, &proposal_id, &Support::For, &500);
-        assert!(governance.has_voted(&proposal_id, &voter));
-        assert!(governance.try_cast_vote(&voter, &proposal_id, &Support::For, &1).is_err());
-        assert_eq!(TokenClient::new(&env, &token).balance(&governance_id), 500);
+    #[test]
+    fn vetoer_can_veto_active_proposal_but_unrelated_account_cannot() {
+        let f = Fixture::new();
+        let id = f.propose();
+        let outsider = Address::generate(&f.env);
+        assert!(f.client.try_veto(&id, &outsider).is_err());
+        f.client.veto(&id, &f.vetoer);
+        assert_eq!(f.client.proposal(&id).status, ProposalStatus::Vetoed);
+        assert_eq!(f.client.config().active_proposals, 0);
+    }
 
-        env.ledger().set_sequence_number(end);
+    #[test]
+    fn same_token_treasury_cannot_spend_voter_escrow() {
+        let f = Fixture::new();
+        let id = f.propose();
+        f.client
+            .cast_vote(&f.alice, &id, &VoteChoice::For, &23);
+        f.at(f.client.proposal(&id).end_ledger);
+        f.client.finalize(&id);
+        f.at(f.client.proposal(&id).eta);
+
+        // Only 500 tokens are treasury funds; escrowed voting power stays held.
         assert_eq!(
-            governance.finalize_proposal(&proposal_id),
-            ProposalState::Queued
+            TokenClient::new(&f.env, &f.token).balance(&f.client.address),
+            1_500
         );
-        assert!(governance.try_execute_proposal(&proposal_id).is_err());
-        env.ledger().set_sequence_number(end + 10);
-        governance.execute_proposal(&proposal_id);
-        assert_eq!(ActionTargetClient::new(&env, &target_id).count(), 1);
+        f.client.execute(&id);
         assert_eq!(
-            governance.get_proposal(&proposal_id).state,
-            ProposalState::Executed
+            TokenClient::new(&f.env, &f.token).balance(&f.client.address),
+            1_450
         );
-        governance.withdraw_vote_tokens(&voter, &proposal_id);
-        assert_eq!(TokenClient::new(&env, &token).balance(&voter), 1_000);
-        assert_eq!(TokenClient::new(&env, &token).balance(&governance_id), 0);
     }
 }

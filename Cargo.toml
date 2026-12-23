@@ -25,6 +25,7 @@ members = [
     "contracts/reentrancy-guard",
     "contracts/governance",
     "contracts/bridge-pause-guard",
+    "contracts/governance",
     "contracts/yield-farm",
 ]
 
