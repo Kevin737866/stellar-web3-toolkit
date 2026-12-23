@@ -45,6 +45,7 @@ fn route_request(source: &str, destination: &str) -> RouteRequest {
         max_hops: None,
         find_any: false,
         payment_metadata: None,
+        excluded_unavailable: Vec::new(),
     }
 }
 

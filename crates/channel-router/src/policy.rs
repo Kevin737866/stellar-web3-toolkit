@@ -10,6 +10,152 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
+/// Deterministic tie-breaking strategy for equal-cost payment routes.
+///
+/// When multiple routes (or partial paths during search) have identical
+/// primary cost (for example equal `total_fees` in cheapest-route search),
+/// `TieBreaker` defines a strict total order so route selection is reproducible
+/// regardless of graph insertion order or hash map iteration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TieBreaker {
+    /// Canonical deterministic order (default):
+    /// 1. Fewer hops
+    /// 2. Lower total CLTV delta (timeout safety)
+    /// 3. Lexicographically smallest `(channel_id, node_id)` hop sequence
+    #[default]
+    Canonical,
+    /// Prefer fewer hops first, then lexicographically smallest hop sequence.
+    FewestHops,
+    /// Prefer lower total CLTV delta (timeout safety) first, then fewer hops,
+    /// then lexicographically smallest hop sequence.
+    LowestCltv,
+    /// Break ties directly by lexicographically smallest `(channel_id, node_id)`
+    /// hop sequence.
+    Lexicographical,
+}
+
+impl TieBreaker {
+    /// Compare two hop slices according to this tie-breaking strategy.
+    ///
+    /// Distinct routes always have a strict total order because the fallback
+    /// compares the full `(channel_id, node_id)` sequence lexicographically.
+    pub fn compare_hops(&self, a: &[RouteHop], b: &[RouteHop]) -> Ordering {
+        let total_cltv = |hops: &[RouteHop]| -> u64 {
+            hops.iter()
+                .fold(0u64, |acc, hop| acc.saturating_add(hop.cltv_delta as u64))
+        };
+        let lex_cmp = || {
+            a.iter()
+                .map(|h| (&h.channel_id, &h.node_id))
+                .cmp(b.iter().map(|h| (&h.channel_id, &h.node_id)))
+        };
+
+        match self {
+            TieBreaker::Canonical => a
+                .len()
+                .cmp(&b.len())
+                .then_with(|| total_cltv(a).cmp(&total_cltv(b)))
+                .then_with(lex_cmp),
+            TieBreaker::FewestHops => a.len().cmp(&b.len()).then_with(lex_cmp),
+            TieBreaker::LowestCltv => total_cltv(a)
+                .cmp(&total_cltv(b))
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(lex_cmp),
+            TieBreaker::Lexicographical => lex_cmp(),
+        }
+    }
+
+    /// Compare two routes according to this tie-breaking strategy.
+    pub fn compare_routes(&self, a: &Route, b: &Route) -> Ordering {
+        self.compare_hops(&a.hops, &b.hops)
+    }
+}
+
+/// Composite search key for deterministic route selection during graph search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchKey {
+    pub primary_cost: i128,
+    pub hops: usize,
+    pub total_cltv: u64,
+    pub path: Vec<(String, String)>,
+    pub tie_breaker: TieBreaker,
+}
+
+impl SearchKey {
+    pub fn root(primary_cost: i128, tie_breaker: TieBreaker) -> Self {
+        Self {
+            primary_cost,
+            hops: 0,
+            total_cltv: 0,
+            path: Vec::new(),
+            tie_breaker,
+        }
+    }
+
+    pub fn extend(
+        &self,
+        new_primary_cost: i128,
+        channel_id: &str,
+        node_id: &str,
+        cltv_delta: u32,
+    ) -> Self {
+        let mut path = self.path.clone();
+        path.push((channel_id.to_string(), node_id.to_string()));
+        Self {
+            primary_cost: new_primary_cost,
+            hops: self.hops + 1,
+            total_cltv: self.total_cltv.saturating_add(cltv_delta as u64),
+            path,
+            tie_breaker: self.tie_breaker,
+        }
+    }
+}
+
+impl Ord for SearchKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.primary_cost
+            .cmp(&other.primary_cost)
+            .then_with(|| match self.tie_breaker {
+                TieBreaker::Canonical => self
+                    .hops
+                    .cmp(&other.hops)
+                    .then_with(|| self.total_cltv.cmp(&other.total_cltv))
+                    .then_with(|| self.path.cmp(&other.path)),
+                TieBreaker::FewestHops => self
+                    .hops
+                    .cmp(&other.hops)
+                    .then_with(|| self.path.cmp(&other.path)),
+                TieBreaker::LowestCltv => self
+                    .total_cltv
+                    .cmp(&other.total_cltv)
+                    .then_with(|| self.hops.cmp(&other.hops))
+                    .then_with(|| self.path.cmp(&other.path)),
+                TieBreaker::Lexicographical => self.path.cmp(&other.path),
+            })
+    }
+}
+
+impl PartialOrd for SearchKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Return a node's `(neighbor_id, channel_id)` pairs in sorted deterministic order.
+pub(crate) fn sorted_neighbors<'a>(
+    graph: &'a NetworkGraph,
+    node_id: &str,
+) -> Vec<(&'a String, &'a String)> {
+    let mut neighbors: Vec<(&String, &String)> = graph
+        .adjacency
+        .get(node_id)
+        .map(|m| m.iter().collect())
+        .unwrap_or_default();
+    neighbors.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+    neighbors
+}
+
+/// Routing preferences and constraints
 /// Detailed reasons why a route or channel violates a routing policy (Issue #365)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyViolation {
@@ -158,6 +304,8 @@ pub struct RoutingPolicy {
     /// (which are permanently skipped), entries here can carry an expiry
     /// timestamp so scheduling code knows when to clear them.
     pub temporarily_unavailable: Vec<UnavailableChannel>,
+    /// Tie-breaking strategy for equal-cost routes.
+    pub tie_breaker: TieBreaker,
 }
 
 impl Default for RoutingPolicy {
@@ -176,6 +324,7 @@ impl Default for RoutingPolicy {
             min_amount: 1,
             max_amount: i128::MAX / 2,
             temporarily_unavailable: Vec::new(),
+            tie_breaker: TieBreaker::default(),
         }
     }
 }
@@ -611,4 +760,42 @@ mod tests {
         assert!(diagnostic.contains("hop count 2 exceeds limit 1"));
         assert!(diagnostic.contains("forbidden_node"));
     }
+    #[test]
+    fn test_route_meets_requirements_rejects_cumulative_fee_over_budget() {
+        let policy = RoutingPolicy::default();
+        let hop = RouteHop::new("ch1".to_string(), "bob".to_string(), 1000, 10, 0);
+        let route = Route {
+            hops: vec![hop.clone(), hop],
+            total_fees: 20,
+            total_amount: 1000,
+            success_probability: 1.0,
+            metadata: Default::default(),
+        };
+        let over_budget = RouteRequest {
+            source: "alice".to_string(),
+            destination: "carol".to_string(),
+            amount: 1000,
+            max_fee_budget: Some(15),
+            max_hops: Some(5),
+            find_any: false,
+            payment_metadata: None,
+            excluded_unavailable: Vec::new(),
+        };
+        assert_eq!(
+            policy.route_meets_requirements(&route, &over_budget),
+            Err(RoutingError::FeeExceedsBudget {
+                fee: 20,
+                budget: 15,
+            })
+        );
+
+        let exact_budget = RouteRequest {
+            max_fee_budget: Some(20),
+            ..over_budget
+        };
+        assert!(policy
+            .route_meets_requirements(&route, &exact_budget)
+            .is_ok());
+    }
+
 }

@@ -88,6 +88,7 @@ fn end_to_end_deterministic_routing_and_policy_selection() {
         max_hops: Some(5),
         find_any: false,
         payment_metadata: None,
+        excluded_unavailable: Vec::new(),
     };
 
     // 1. Crate-level entry point is deterministic across insertion orders.

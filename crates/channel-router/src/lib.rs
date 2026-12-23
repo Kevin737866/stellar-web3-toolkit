@@ -25,6 +25,7 @@ use priority_queue::PriorityQueue;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashSet;
+pub use policy::TieBreaker;
 use thiserror::Error;
 
 /// Maximum number of hops allowed in a route
@@ -198,6 +199,19 @@ pub enum RoutingError {
 
     #[error("Route declares {declared} in fees but its hops sum to {actual}")]
     InconsistentRouteFees { declared: i128, actual: i128 },
+
+    #[error("Channel {channel_id} does not connect {from} to {to}")]
+    InvalidRouteDirection {
+        channel_id: String,
+        from: String,
+        to: String,
+    },
+
+    #[error("Max hop count {count} is below minimum {min}")]
+    MaxHopCountTooLow { count: usize, min: usize },
+
+    #[error("Max hop count {count} exceeds maximum {max}")]
+    MaxHopCountTooHigh { count: usize, max: usize },
 
     #[error("Route requires total CLTV delta {required}, above budget of {max_allowed}")]
     TimeoutExceedsBudget { required: u32, max_allowed: u32 },
@@ -592,7 +606,11 @@ pub struct RouteRequest {
     pub destination: String,
     /// Amount to route
     pub amount: i128,
-    /// Maximum fee budget (optional)
+    /// Maximum cumulative fee budget (optional).
+    ///
+    /// The sum of the fees of all hops in the route must not exceed this
+    /// value. Routes whose cumulative fees exceed the budget are rejected
+    /// with [`RoutingError::FeeExceedsBudget`].
     pub max_fee_budget: Option<i128>,
     /// Maximum hops (optional)
     pub max_hops: Option<usize>,
@@ -937,101 +955,82 @@ pub fn find_best_route_with_tie_breaker(
             }
         }
 
+        if current_key.hops >= max_hops {
+            continue;
+        }
+
         // Amount arriving at this node, which is what the next hop charges on.
         let current_amount = *amount_at.get(&node_id).unwrap_or(&request.amount);
         let dist_cost = current_key.primary_cost;
 
         // Check all neighbors in deterministic sorted order
         for (neighbor_id, channel_id) in policy::sorted_neighbors(graph, &node_id) {
-            if let Some(channel) = graph.channels.get(channel_id) {
-                // A hop that advertises an absurd fee schedule is never
-                // admitted, no matter how cheap the rest of the route is.
-                if cap.check_channel(channel).is_err() {
-                    continue;
-                }
+            let Some(channel) = graph.channels.get(channel_id) else {
+                continue;
+            };
 
-        // Check all neighbors
-        if let Some(neighbors) = graph.adjacency.get(&node_id) {
-            for (neighbor_id, channel_id) in neighbors {
-                if let Some(channel) = graph.channels.get(channel_id) {
-                    // Skip channels that are temporarily unavailable.
-                    if excluded.contains(channel_id.as_str()) {
-                        continue;
-                    }
+            // Skip channels that are temporarily unavailable.
+            if excluded.contains(channel_id.as_str()) {
+                continue;
+            }
 
-                    // A hop that advertises an absurd fee schedule is never
-                    // admitted, no matter how cheap the rest of the route is.
-                    if cap.check_channel(channel).is_err() {
-                        continue;
-                    }
+            // A hop that advertises an absurd fee schedule is never
+            // admitted, no matter how cheap the rest of the route is.
+            if cap.check_channel(channel).is_err() {
+                continue;
+            }
 
-                    // Determine direction and available capacity.
-                    //
-                    // `neighbor_id` is where we are heading, so the capacity we
-                    // need is the one leaving `node_id`: when the neighbour is
-                    // `node_a`, we are `node_b` and travel along `b_to_a`.
-                    // Reading the opposite direction lets a payment be routed
-                    // through a hop that has no room for it.
-                    let (available_capacity, _direction) = if &channel.node_a == neighbor_id {
-                        (channel.capacity_b_to_a, Direction::BToA)
-                    } else {
-                        (channel.capacity_a_to_b, Direction::AToB)
-                    };
+            // `neighbor_id` is where we are heading, so the capacity we
+            // need is the one leaving `node_id`.
+            let available_capacity = if &channel.node_a == neighbor_id {
+                channel.capacity_b_to_a
+            } else {
+                channel.capacity_a_to_b
+            };
 
-                    // Skip if channel doesn't have enough capacity
-                    let amount_at_next_hop = current_amount;
-                    if available_capacity < amount_at_next_hop {
-                        continue;
-                    }
+            if available_capacity < current_amount {
+                continue;
+            }
 
-                    // Calculate fee for this hop
-                    let fee = calculate_channel_fee(
-                        amount_at_next_hop,
-                        channel.base_fee,
-                        channel.fee_rate,
-                        channel.cltv_delta,
-                    );
+            // Reject negative base fees to prevent negative-weight cycles
+            if channel.base_fee < 0 {
+                continue;
+            }
 
-                // Reject negative base fees to prevent negative-weight cycles
-                if channel.base_fee < 0 {
-                    continue;
-                }
+            // Calculate fee for this hop
+            let fee = calculate_channel_fee(
+                current_amount,
+                channel.base_fee,
+                channel.fee_rate,
+                channel.cltv_delta,
+            );
+            if fee < 0 {
+                continue;
+            }
 
-                // Calculate fee for this hop
-                let fee = calculate_channel_fee(
-                    amount_at_next_hop,
-                    channel.base_fee,
-                    channel.fee_rate,
-                    channel.cltv_delta,
+            let Some(next_dist) = dist_cost.checked_add(fee) else {
+                continue;
+            };
+            let Some(next_amount) = current_amount.checked_add(fee) else {
+                continue;
+            };
+
+            let next_key =
+                current_key.extend(next_dist, channel_id, neighbor_id, channel.cltv_delta);
+
+            let is_better = match best_keys.get(neighbor_id) {
+                None => true,
+                Some(existing) => &next_key < existing,
+            };
+
+            if is_better {
+                best_keys.insert(neighbor_id.clone(), next_key.clone());
+                amount_at.insert(neighbor_id.clone(), next_amount);
+                prev.insert(
+                    neighbor_id.clone(),
+                    (node_id.clone(), channel_id.clone(), current_amount, fee),
                 );
-                if fee < 0 {
-                    continue;
-                }
-
-                let Some(next_dist) = dist_cost.checked_add(fee) else {
-                    continue;
-                };
-                let Some(next_amount) = current_amount.checked_add(fee) else {
-                    continue;
-                };
-
-                let next_key =
-                    current_key.extend(next_dist, channel_id, neighbor_id, channel.cltv_delta);
-
-                let is_better = match best_keys.get(neighbor_id) {
-                    None => true,
-                    Some(existing) => &next_key < existing,
-                };
-
-                if is_better {
-                    best_keys.insert(neighbor_id.clone(), next_key.clone());
-                    amount_at.insert(neighbor_id.clone(), next_amount);
-                    prev.insert(
-                        neighbor_id.clone(),
-                        (node_id.clone(), channel_id.clone(), current_amount, fee),
-                    );
-                    pq.push(neighbor_id.clone(), Reverse(next_key));
-                }
+                pq.push(neighbor_id.clone(), Reverse(next_key));
             }
         }
     }
@@ -1124,6 +1123,54 @@ pub fn find_best_route_with_tie_breaker(
     validate_route_direction_and_balance(graph, &request.source, &route)?;
 
     Ok(route)
+}
+
+
+/// Validate that every hop in `route` traverses a channel in a valid direction
+/// from `source` and has sufficient directional balance in `graph`.
+pub fn validate_route_direction_and_balance(
+    graph: &NetworkGraph,
+    source: &str,
+    route: &Route,
+) -> Result<(), RoutingError> {
+    if !graph.has_node(source) {
+        return Err(RoutingError::NodeNotFound {
+            node: source.to_string(),
+        });
+    }
+    if route.hops.is_empty() {
+        return Err(RoutingError::NoPathFound {
+            origin: source.to_string(),
+            destination: source.to_string(),
+        });
+    }
+
+    let mut current_node = source;
+    for hop in &route.hops {
+        if hop.amount <= 0 {
+            return Err(RoutingError::BelowDustLimit {
+                amount: hop.amount,
+                dust_limit: 1,
+            });
+        }
+        let channel = graph
+            .get_channel(&hop.channel_id)
+            .ok_or_else(|| RoutingError::ChannelNotFound {
+                channel_id: hop.channel_id.clone(),
+            })?;
+        let direction = channel.direction_for_hop(current_node, &hop.node_id)?;
+        let available = channel.available_capacity(direction);
+        if available < hop.amount {
+            return Err(RoutingError::InsufficientCapacity {
+                needed: hop.amount,
+                available,
+                channel_id: hop.channel_id.clone(),
+            });
+        }
+        current_node = &hop.node_id;
+    }
+
+    Ok(())
 }
 
 /// Explain why candidate routes failed policy checks.

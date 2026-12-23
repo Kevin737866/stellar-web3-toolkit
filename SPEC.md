@@ -556,6 +556,10 @@ Key modules:
 - `graph.rs` - Network graph data structure
 - `policy.rs` - Routing policies and fee estimation
 
+Route search and policy evaluation reject any route whose cumulative fees
+(sum of all hop fees) exceed the request's `max_fee_budget` with
+`RoutingError::FeeExceedsBudget`.
+
 ### 14.3 Watchtower Service
 
 Located at: `crates/watchtower/`
