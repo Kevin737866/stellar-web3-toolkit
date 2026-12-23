@@ -12,6 +12,7 @@ pub mod completions;
 pub mod compliance;
 pub mod conviction;
 pub mod deploy_config;
+pub mod deploy_dry_run;
 pub mod env_config;
 pub mod error;
 pub mod example_gallery;
@@ -73,6 +74,10 @@ pub use deploy_config::{
     ContractEntry, DeploymentNetwork, DeploymentSpec, DeploymentValidationReport,
     DeploymentValidator, Finding as DeployFinding, Severity as DeploySeverity, SubmitConfig,
 };
+pub use deploy_dry_run::{
+    build_dry_run_output, dry_run_from_file, ContractDryRunPlan, DeployAction,
+    DeploymentDryRunOutput, DryRunOptions, DryRunSummary, DRY_RUN_SCHEMA_VERSION,
+};
 pub use env_config::{
     validate_directory, EnvConfig, EnvValidation, EnvValidationReport, Finding as EnvFinding,
     Severity as EnvSeverity, ENVIRONMENTS,
@@ -122,7 +127,6 @@ pub use soroban_rpc::{
     HttpSorobanRpcClient, PollConfig, PollError, PollOutcome, SorobanRpcTransport,
     TerminalTransactionResult, TransactionReceipt, TransactionStatusResponse,
 };
-pub use state_inspector::{Durability, StateEntry, StateInspector, StatePage, StateQuery};
 pub use timelock::{
     authorize_governance_action, DelayKind, GovernanceAction, GovernanceRole,
     ProposalQuorumProgress, TimelockError, TimelockPolicy, MAX_PAUSE_DELAY, MIN_PAUSE_DELAY,
