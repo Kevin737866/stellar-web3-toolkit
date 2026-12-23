@@ -199,6 +199,7 @@ mod tests {
             closing_tx_hash: None,
             timeout: 100,
             fee_percentage: 0,
+            channel_reserve: 0,
             pending_htlcs: Vec::new(),
             local_secret: vec![1, 2, 3],
             remote_public_key: vec![4, 5, 6],

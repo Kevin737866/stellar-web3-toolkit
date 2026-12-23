@@ -30,6 +30,17 @@ impl ChannelManager {
         if initial_balance_a < 0 || initial_balance_b < 0 {
             return Err(PaymentChannelError::InvalidBalance);
         }
+        if initial_balance_a > crate::MAX_CHANNEL_AMOUNT
+            || initial_balance_b > crate::MAX_CHANNEL_AMOUNT
+        {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
+        }
+        let initial_total = initial_balance_a
+            .checked_add(initial_balance_b)
+            .ok_or(PaymentChannelError::AmountExceedsMaximum)?;
+        if initial_total > crate::MAX_CHANNEL_AMOUNT {
+            return Err(PaymentChannelError::AmountExceedsMaximum);
+        }
 
         if timeout < 60 {
             return Err(PaymentChannelError::InvalidTimeout);
@@ -235,9 +246,24 @@ impl ChannelManager {
             return Err(PaymentChannelError::InvalidBalance);
         }
 
-        channel.balance_a += amount;
-        channel.balance_b += amount;
-        channel.total_balance += amount * 2;
+        let new_a = channel
+            .balance_a
+            .checked_add(amount)
+            .filter(|balance| *balance <= crate::MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsMaximum)?;
+        let new_b = channel
+            .balance_b
+            .checked_add(amount)
+            .filter(|balance| *balance <= crate::MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsMaximum)?;
+        let new_total = new_a
+            .checked_add(new_b)
+            .filter(|total| *total <= crate::MAX_CHANNEL_AMOUNT)
+            .ok_or(PaymentChannelError::AmountExceedsMaximum)?;
+
+        channel.balance_a = new_a;
+        channel.balance_b = new_b;
+        channel.total_balance = new_total;
         channel.sequence_number += 1;
 
         Ok(())
