@@ -134,3 +134,45 @@ fn wasm_mismatch_never_contacts_rpc_and_leaves_no_receipt() {
     assert!(matches!(err, PresignedDeployError::WasmHashMismatch { .. }));
     assert!(!receipt_path.exists());
 }
+
+#[test]
+fn end_to_end_failed_rpc_submission_preserves_diagnostic_details_without_receipt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let receipt_path = dir.path().join("deploy.json");
+
+    let (url, hits, handle) = spawn_mock_rpc_server(vec![(
+        200,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"status":"ERROR","hash":"rejtx88","latestLedger":912,"latestLedgerCloseTime":"1700000912","errorResultXdr":"ERR_XDR_BASE64==","diagnosticEventsXdr":["EVT_A==","EVT_B=="]}}"#
+            .to_string(),
+    )]);
+
+    let mut req = PresignedDeployRequest::new(&url, "AAAA");
+    req.receipt_path = Some(receipt_path.clone());
+
+    let err = submit_presigned_deployment(&req, &UreqRpcTransport).unwrap_err();
+    handle.join().expect("server thread");
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(!receipt_path.exists(), "failed submission must not write receipt");
+
+    let diagnostics = err
+        .diagnostics()
+        .expect("failed RPC submission must preserve diagnostics");
+    assert_eq!(diagnostics.tx_hash.as_deref(), Some("rejtx88"));
+    assert_eq!(diagnostics.status.as_deref(), Some("ERROR"));
+    assert_eq!(diagnostics.latest_ledger, Some(912));
+    assert_eq!(
+        diagnostics.latest_ledger_close_time.as_deref(),
+        Some("1700000912")
+    );
+    assert_eq!(
+        diagnostics.error_result_xdr.as_deref(),
+        Some("ERR_XDR_BASE64==")
+    );
+    assert_eq!(
+        diagnostics.diagnostic_events_xdr,
+        vec!["EVT_A==".to_string(), "EVT_B==".to_string()]
+    );
+    assert_eq!(diagnostics.attempts, 1);
+    assert_eq!(diagnostics.http_status, Some(200));
+}
