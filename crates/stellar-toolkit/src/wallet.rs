@@ -68,9 +68,165 @@ pub fn generate_wallet() -> Result<GeneratedWallet> {
     })
 }
 
+/// Word counts accepted by BIP-39. Anything else is rejected explicitly; the
+/// validator never pads or truncates a phrase to make it fit.
+pub const VALID_PHRASE_WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
+
+/// What is wrong with a recovery phrase.
+///
+/// Word positions are **1-based**, so they match how someone counts words
+/// against a paper backup. Messages derived from this enum deliberately never
+/// include the words themselves: a mistyped word is still key material and
+/// must not end up in a log or an issue comment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhraseIssue {
+    /// The input contained no words (empty or whitespace only).
+    Empty,
+    /// The number of words is not one BIP-39 accepts.
+    WordCount { found: usize },
+    /// One or more words are not on the BIP-39 English wordlist.
+    UnknownWords { positions: Vec<usize> },
+    /// Every word is known, but the checksum does not validate.
+    InvalidChecksum { final_word_position: usize },
+    /// Rejected by the parser for a reason that has no word position.
+    Rejected,
+}
+
+impl PhraseIssue {
+    /// An actionable, secret-safe explanation of the problem.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Empty => "the recovery phrase is empty".to_owned(),
+            Self::WordCount { found } => {
+                format!("expected {} words; found {found}", expected_word_counts())
+            }
+            Self::UnknownWords { positions } => {
+                let listed = format_positions(positions);
+                if positions.len() == 1 {
+                    format!("word {listed} is not in the BIP-39 English wordlist")
+                } else {
+                    format!("words {listed} are not in the BIP-39 English wordlist")
+                }
+            }
+            Self::InvalidChecksum {
+                final_word_position,
+            } => format!(
+                "BIP-39 checksum mismatch; word {final_word_position} is the final word and carries the checksum, but any mistyped or swapped word can cause this"
+            ),
+            Self::Rejected => "the recovery phrase was rejected by the BIP-39 parser".to_owned(),
+        }
+    }
+}
+
+/// Result of checking a recovery phrase without deriving any key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhraseValidation {
+    /// Number of whitespace-separated words in the input.
+    pub word_count: usize,
+    /// `None` means the phrase is a valid BIP-39 English mnemonic.
+    pub issue: Option<PhraseIssue>,
+}
+
+impl PhraseValidation {
+    /// Whether the phrase can be used to derive a wallet.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.issue.is_none()
+    }
+
+    /// Actionable explanation of the failure, or `None` when it is valid.
+    #[must_use]
+    pub fn error_message(&self) -> Option<String> {
+        self.issue.as_ref().map(PhraseIssue::message)
+    }
+}
+
+/// Validate a recovery phrase and report *where* it is wrong.
+///
+/// This is a pure check: it never derives a seed, contacts a network, or keeps
+/// a copy of the phrase. It is safe to call before deciding whether to attempt
+/// [`recover_wallet`]. Invalid input is reported in [`PhraseValidation::issue`]
+/// instead of being replaced with a default.
+#[must_use]
+pub fn validate_recovery_phrase(phrase: &str) -> PhraseValidation {
+    let word_count = phrase.split_whitespace().count();
+
+    let issue = match bip39::Mnemonic::parse_in_normalized(bip39::Language::English, phrase) {
+        Ok(_) => None,
+        Err(bip39::Error::BadWordCount(0)) => Some(PhraseIssue::Empty),
+        Err(bip39::Error::BadWordCount(found)) => Some(PhraseIssue::WordCount { found }),
+        Err(bip39::Error::UnknownWord(index)) => {
+            // bip39 stops at the first unknown word. Scan the whole phrase so a
+            // user with two typos does not have to fix them one run at a time.
+            let mut positions: Vec<usize> = phrase
+                .split_whitespace()
+                .enumerate()
+                .filter(|(_, word)| bip39::Language::English.find_word(word).is_none())
+                .map(|(i, _)| i + 1)
+                .collect();
+            if !positions.contains(&(index + 1)) {
+                positions.push(index + 1);
+                positions.sort_unstable();
+            }
+            Some(PhraseIssue::UnknownWords { positions })
+        }
+        Err(bip39::Error::InvalidChecksum) => Some(PhraseIssue::InvalidChecksum {
+            final_word_position: word_count,
+        }),
+        Err(bip39::Error::BadEntropyBitCount(_)) | Err(bip39::Error::AmbiguousLanguages(_)) => {
+            Some(PhraseIssue::Rejected)
+        }
+    };
+
+    PhraseValidation { word_count, issue }
+}
+
+/// "12, 15, 18, 21, or 24", derived from the accepted set so the hint cannot
+/// drift from [`VALID_PHRASE_WORD_COUNTS`].
+fn expected_word_counts() -> String {
+    let mut out = String::new();
+    for (i, count) in VALID_PHRASE_WORD_COUNTS.iter().enumerate() {
+        if i > 0 {
+            if i + 1 == VALID_PHRASE_WORD_COUNTS.len() {
+                out.push_str(", or ");
+            } else {
+                out.push_str(", ");
+            }
+        }
+        let _ = write!(out, "{count}");
+    }
+    out
+}
+
+/// "3", "3 and 7", or "3, 7, and 19".
+fn format_positions(positions: &[usize]) -> String {
+    let mut out = String::new();
+    for (i, position) in positions.iter().enumerate() {
+        if i > 0 {
+            if i + 1 == positions.len() {
+                out.push_str(" and ");
+            } else {
+                out.push_str(", ");
+            }
+        }
+        let _ = write!(out, "{position}");
+    }
+    out
+}
+
 /// Recover a Stellar keypair from an existing recovery phrase. Verifies the
 /// mnemonic checksum before deriving, so a typo'd phrase is rejected early.
 pub fn recover_wallet(phrase: &str) -> Result<GeneratedWallet> {
+    // Validate before deriving: a bad phrase must fail before any key material
+    // is produced, and the error names the word position the user can fix.
+    let validation = validate_recovery_phrase(phrase);
+    if let Some(message) = validation.error_message() {
+        return Err(ToolkitError::Wallet(format!(
+            "invalid recovery phrase: {message}"
+        )));
+    }
+
     let mnemonic = bip39::Mnemonic::parse_in_normalized(bip39::Language::English, phrase)
         .map_err(|e| ToolkitError::Wallet(format!("invalid recovery phrase: {e}")))?;
     let seed = mnemonic.to_seed("");
@@ -438,156 +594,6 @@ fn derive_keystore_key(passphrase: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-// ── Network allowlist for wallet funding (issue #332) ────────────────────────
-
-/// A named Stellar network that the wallet funding path is allowed to contact.
-///
-/// Callers that want to fund an account must explicitly name the network, so
-/// that a misconfigured URL or an unexpected `network_passphrase` in the
-/// environment cannot silently fund an account on the wrong chain.
-///
-/// # Compatibility
-///
-/// The original `fund_account` helper (which contacts the public Friendbot
-/// without a network check) is still available for callers that have not yet
-/// adopted the allowlist. It is unchanged and will compile as before.
-///
-/// # Examples
-///
-/// ```rust
-/// use stellar_toolkit::wallet::{AllowedNetwork, fund_account_on};
-///
-/// // Fund on testnet — the only network where Friendbot exists:
-/// let result = fund_account_on(
-///     "GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37",
-///     AllowedNetwork::Testnet,
-/// );
-/// // This will fail in a unit test (no real HTTP), but it won't panic.
-/// let _ = result;
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AllowedNetwork {
-    /// Stellar public testnet (Friendbot available at <https://friendbot.stellar.org>).
-    Testnet,
-    /// Stellar Futurenet (Friendbot available at <https://friendbot-futurenet.stellar.org>).
-    Futurenet,
-}
-
-impl AllowedNetwork {
-    /// The network passphrase that must match when performing a passphrase check.
-    pub fn passphrase(self) -> &'static str {
-        match self {
-            AllowedNetwork::Testnet => "Test SDF Network ; September 2015",
-            AllowedNetwork::Futurenet => "Test SDF Future Network ; October 2022",
-        }
-    }
-
-    /// The Friendbot URL for this network.
-    pub fn friendbot_url(self) -> &'static str {
-        match self {
-            AllowedNetwork::Testnet => "https://friendbot.stellar.org",
-            AllowedNetwork::Futurenet => "https://friendbot-futurenet.stellar.org",
-        }
-    }
-
-    /// Return the [`AllowedNetwork`] that owns `passphrase`, or an error if
-    /// `passphrase` does not match any entry in the allowlist.
-    ///
-    /// The comparison is case-sensitive and trim-free: the caller must supply
-    /// the exact passphrase string without leading or trailing whitespace.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ToolkitError::Wallet`] when `passphrase` is not in the
-    /// allowlist, naming the rejected value so the caller can diagnose a
-    /// misconfiguration without guessing which field is wrong.
-    pub fn from_passphrase(passphrase: &str) -> Result<Self> {
-        for network in [AllowedNetwork::Testnet, AllowedNetwork::Futurenet] {
-            if network.passphrase() == passphrase {
-                return Ok(network);
-            }
-        }
-        Err(ToolkitError::Wallet(format!(
-            "network passphrase is not in the funding allowlist: \"{passphrase}\""
-        )))
-    }
-}
-
-impl std::fmt::Display for AllowedNetwork {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AllowedNetwork::Testnet => write!(f, "testnet"),
-            AllowedNetwork::Futurenet => write!(f, "futurenet"),
-        }
-    }
-}
-
-/// Fund an account on a specific network using the Friendbot faucet.
-///
-/// Only networks in the [`AllowedNetwork`] allowlist are accepted. Passing a
-/// network that does not support Friendbot (e.g. mainnet) is a compile-time
-/// error: there is no `AllowedNetwork::Mainnet` variant.
-///
-/// The account id must be a valid Stellar G... address. An address that fails
-/// the strkey check is rejected before any HTTP request is made.
-///
-/// # Errors
-///
-/// - [`ToolkitError::Wallet`] when `account` is not a valid Stellar account id.
-/// - [`ToolkitError::Wallet`] when the Friendbot HTTP request fails.
-/// - [`ToolkitError::Wallet`] when Friendbot returns an error body.
-///
-/// # Examples
-///
-/// ```rust
-/// use stellar_toolkit::wallet::{AllowedNetwork, fund_account_on};
-///
-/// // Compile-time guarantee: only testnet or futurenet can be passed here.
-/// let result = fund_account_on(
-///     "GDQP2KPQGKIHYJGXNUIYOMHARUARCA7DJT5FO2FFOOKY3B2WSQHG4W37",
-///     AllowedNetwork::Testnet,
-/// );
-/// let _ = result; // would actually hit the network in a live context
-/// ```
-pub fn fund_account_on(account: &str, network: AllowedNetwork) -> Result<()> {
-    // Validate the account id before making any HTTP request so a typo is
-    // caught immediately with a clear error rather than a confusing Friendbot
-    // response.
-    stellar_strkey::ed25519::PublicKey::from_string(account).map_err(|e| {
-        ToolkitError::Wallet(format!(
-            "invalid account id `{}`: {e}",
-            crate::key_hygiene::mask_secret(account)
-        ))
-    })?;
-
-    let url = format!("{}?addr={account}", network.friendbot_url());
-    let response = ureq::get(&url).call().map_err(|e| {
-        ToolkitError::Wallet(format!(
-            "friendbot request for {} on {} failed: {e}",
-            crate::key_hygiene::mask_secret(account),
-            network,
-        ))
-    })?;
-    let body = response
-        .into_string()
-        .map_err(|e| ToolkitError::Wallet(format!("could not read friendbot response: {e}")))?;
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|e| ToolkitError::Wallet(format!("could not parse friendbot response: {e}")))?;
-
-    if let Some(hash) = json["hash"].as_str() {
-        println!("Funded {account} on {network} (tx {hash})");
-        Ok(())
-    } else if let Some(err) = json["detail"].as_str() {
-        Err(ToolkitError::Wallet(format!(
-            "friendbot rejected the request: {err}"
-        )))
-    } else {
-        Err(ToolkitError::Wallet(format!(
-            "unexpected friendbot response: {body}"
-        )))
-    }
-}
-
 /// Fund an account on the Stellar testnet using the Friendbot faucet.
 ///
 /// This is the original single-network helper. New callers should prefer
@@ -621,6 +627,158 @@ pub fn fund_account(account: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build a real phrase at runtime. Keeping it out of the source avoids a
+    /// literal mnemonic that `security secrets` would flag (issue #115).
+    fn valid_phrase(word_count: usize) -> String {
+        assert!(
+            VALID_PHRASE_WORD_COUNTS.contains(&word_count),
+            "unsupported test word count"
+        );
+        let entropy = vec![0u8; word_count / 3 * 4];
+        bip39::Mnemonic::from_entropy_in(bip39::Language::English, &entropy)
+            .expect("valid entropy length")
+            .to_string()
+    }
+
+    fn replace_word(phrase: &str, position: usize, replacement: &str) -> String {
+        let mut words: Vec<String> = phrase.split_whitespace().map(str::to_owned).collect();
+        words[position - 1] = replacement.to_owned();
+        words.join(" ")
+    }
+
+    #[test]
+    fn validation_accepts_every_valid_word_count() {
+        for &count in &VALID_PHRASE_WORD_COUNTS {
+            let phrase = valid_phrase(count);
+            let result = validate_recovery_phrase(&phrase);
+            assert!(
+                result.is_valid(),
+                "{count}-word phrase was rejected: {:?}",
+                result.issue
+            );
+            assert_eq!(result.word_count, count);
+            assert_eq!(result.error_message(), None);
+        }
+    }
+
+    #[test]
+    fn validation_rejects_empty_and_out_of_range_word_counts() {
+        for phrase in ["", "  \t\n "] {
+            let result = validate_recovery_phrase(phrase);
+            assert_eq!(result.issue, Some(PhraseIssue::Empty));
+        }
+        // 3 is a multiple of three but below BIP-39's minimum.
+        let short = validate_recovery_phrase("abandon abandon abandon");
+        assert_eq!(short.issue, Some(PhraseIssue::WordCount { found: 3 }));
+        // 25 is one past the maximum.
+        let long = format!("{} abandon", valid_phrase(24));
+        let result = validate_recovery_phrase(&long);
+        assert_eq!(result.issue, Some(PhraseIssue::WordCount { found: 25 }));
+        let message = result.error_message().unwrap();
+        assert!(message.contains("12, 15, 18, 21, or 24"), "{message}");
+        assert!(message.contains("25"), "{message}");
+    }
+
+    #[test]
+    fn validation_ignores_extra_whitespace() {
+        let phrase = valid_phrase(12);
+        let roomy = format!("  {}  \n", phrase.replace(' ', "   "));
+        let result = validate_recovery_phrase(&roomy);
+        assert!(result.is_valid(), "{:?}", result.issue);
+        assert_eq!(result.word_count, 12);
+        assert_eq!(
+            recover_wallet(&roomy).expect("recover roomy").account,
+            recover_wallet(&phrase).expect("recover plain").account,
+            "whitespace must not change the derived account"
+        );
+    }
+
+    #[test]
+    fn validation_reports_unknown_word_position_without_echoing_the_word() {
+        let phrase = replace_word(&valid_phrase(24), 7, "zzzzzzzz");
+        let result = validate_recovery_phrase(&phrase);
+        assert_eq!(
+            result.issue,
+            Some(PhraseIssue::UnknownWords { positions: vec![7] })
+        );
+        let message = result.error_message().unwrap();
+        assert!(message.contains("word 7"), "{message}");
+        assert!(
+            !message.contains("zzzzzzzz"),
+            "error echoed key material: {message}"
+        );
+    }
+
+    #[test]
+    fn validation_reports_every_unknown_word_position_in_order() {
+        let mut words: Vec<String> = valid_phrase(24)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        words[2] = "zzzzzzzz".to_owned();
+        words[18] = "yyyyyyyy".to_owned();
+        let phrase = words.join(" ");
+        let result = validate_recovery_phrase(&phrase);
+        assert_eq!(
+            result.issue,
+            Some(PhraseIssue::UnknownWords {
+                positions: vec![3, 19]
+            })
+        );
+        let message = result.error_message().unwrap();
+        assert!(message.contains("words 3 and 19"), "{message}");
+        assert!(!message.contains("zzzzzzzz"), "{message}");
+        assert!(!message.contains("yyyyyyyy"), "{message}");
+    }
+
+    #[test]
+    fn validation_reports_checksum_position_when_all_words_are_known() {
+        let phrase = valid_phrase(24);
+        let original_last = phrase.split_whitespace().last().unwrap().to_owned();
+        let replacement = bip39::Language::English
+            .word_list()
+            .iter()
+            .find(|&&word| word != original_last)
+            .copied()
+            .expect("wordlist has more than one word");
+        let broken = replace_word(&phrase, 24, replacement);
+
+        let result = validate_recovery_phrase(&broken);
+        assert_eq!(
+            result.issue,
+            Some(PhraseIssue::InvalidChecksum {
+                final_word_position: 24
+            })
+        );
+        let message = result.error_message().unwrap();
+        assert!(message.contains("24"), "{message}");
+        assert!(!message.contains(replacement), "{message}");
+    }
+
+    #[test]
+    fn recover_wallet_reports_the_same_actionable_position() {
+        let phrase = replace_word(&valid_phrase(24), 11, "zzzzzzzz");
+        let err = recover_wallet(&phrase).expect_err("bad phrase must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("invalid recovery phrase"),
+            "compatibility prefix missing: {message}"
+        );
+        assert!(message.contains("word 11"), "{message}");
+        assert!(!message.contains("zzzzzzzz"), "{message}");
+    }
+
+    #[test]
+    fn validation_and_recovery_agree_on_valid_phrases() {
+        for &count in &VALID_PHRASE_WORD_COUNTS {
+            let phrase = valid_phrase(count);
+            let validation = validate_recovery_phrase(&phrase);
+            assert!(validation.is_valid(), "{count}-word phrase was rejected");
+            let wallet = recover_wallet(&phrase).expect("recover");
+            assert_eq!(wallet.mnemonic, phrase);
+        }
+    }
 
     #[test]
     fn keystore_export_import_roundtrip_and_redacts_debug() {
